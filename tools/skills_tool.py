@@ -344,6 +344,24 @@ def _legacy_portable_skill_name(pm, namespace, bare):
                  if entry.get("plugin_key") in keys and entry.get("bare_name") == bare), None)
 
 
+def _is_bare_skill_segment(value: str) -> bool:
+    """True when *value* is a single non-empty skill segment (no path/namespace separators or dot refs)."""
+    return bool(value) and value not in (".", "..") and not any(sep in value for sep in ("/", "\\", ":"))
+
+
+def _nested_category_fallthrough(namespace: Optional[str], bare: str) -> tuple[Optional[str], Optional[str]]:
+    """For ``cat/sub:skill`` (no ``plugin:`` prefix), return ``(error_json, local_category_name)``
+    when every ``/``-delimited segment of *namespace* is a valid identifier; else ``(None, None)``."""
+    from agent.skill_utils import is_valid_namespace
+    if not (namespace and "/" in namespace and all(is_valid_namespace(seg) for seg in namespace.split("/"))):
+        return None, None
+    if bare and ":" not in bare and (lookup_error := skill_lookup_path_error(bare)):
+        return _fail(lookup_error, hint=_LOOKUP_HINT), None
+    if _is_bare_skill_segment(bare):
+        return None, f"{namespace}/{bare}"
+    return None, None
+
+
 def _resolve_plugin_skill(name, file_path, task_id, preprocess):
     """``plugin:skill`` dispatch: ``(result_json, None)`` when answered, else ``(None,
     local_category_name)`` to fall through to the flat-tree scan — categorized local skills also use
@@ -351,13 +369,20 @@ def _resolve_plugin_skill(name, file_path, task_id, preprocess):
     from agent.skill_utils import is_valid_namespace, parse_qualified_name
     from hermes_cli.plugins import discover_plugins, get_plugin_manager
     namespace, bare = parse_qualified_name(name)
-    if namespace == "plugin" and ":" in bare:
+    had_plugin_prefix = namespace == "plugin" and ":" in bare
+    if had_plugin_prefix:
         # The skills index lists plugin skills under a "plugin" heading, and models write that
         # heading as a prefix ("plugin:agent-plugin-blender-5a80e4ba:blender"). A bare skill name
         # never holds a colon, so the remainder is the real qualified name.
         name = bare
         namespace, bare = parse_qualified_name(name)
     if not is_valid_namespace(namespace):
+        # Nested local categories ("mlops/cloud:modal-serverless-gpu") mirror the prompt
+        # index's "<category>:" heading; skip plugin lookup since plugin namespaces never hold '/'.
+        if not had_plugin_prefix:
+            err, local_cat = _nested_category_fallthrough(namespace, bare)
+            if err is not None or local_cat is not None:
+                return err, local_cat
         return _fail(f"Invalid namespace '{namespace}' in '{name}'. Namespaces must match [a-zA-Z0-9_-]+."), None
     discover_plugins()  # idempotent
     pm = get_plugin_manager()
@@ -394,6 +419,8 @@ def _resolve_plugin_skill(name, file_path, task_id, preprocess):
             f"Skill '{bare}' not found in plugin '{namespace}'.",
             available_skills=[f"{namespace}:{s}" for s in available],
             hint=f"The '{namespace}' plugin provides {len(available)} skill(s)."), None
+    if bare and ":" not in bare and (lookup_error := skill_lookup_path_error(bare)):
+        return _fail(lookup_error, hint=_LOOKUP_HINT), None
     return None, (f"{namespace}/{bare}" if bare else None)  # plugin not found → local scan
 
 
@@ -417,6 +444,67 @@ def _is_package_owned_markdown(path: Path, search_root: Path) -> bool:
     )
 
 
+def _has_plugin_prefix(name: str) -> bool:
+    """True when *name* carries the ``plugin:<namespace>:<skill>`` index heading prefix."""
+    from agent.skill_utils import parse_qualified_name
+    namespace, bare = parse_qualified_name(name)
+    return namespace == "plugin" and ":" in bare
+
+
+def _category_lookup_targets(name: str, local_category_name: Optional[str]) -> list[tuple[tuple[str, ...], str]]:
+    """``(category_parts, leaf)`` pairs for categorized lookups (``cat/name``, ``cat/sub/name``,
+    or the slash form of ``cat:name``); empty for bare skill names, ``plugin:<ns>:<skill>``,
+    and multi-segment colon forms like ``cat:sub/foo``."""
+    include_local = bool(local_category_name) and not _has_plugin_prefix(name)
+    if include_local and ":" in name:
+        _, _, bare = name.partition(":")
+        include_local = _is_bare_skill_segment(bare)
+    direct_candidates = (name, local_category_name) if include_local else (name,)
+    targets: list[tuple[tuple[str, ...], str]] = []
+    for direct in filter(None, direct_candidates):
+        if ":" not in direct and len(parts := PurePosixPath(direct.replace("\\", "/")).parts) >= 2:
+            targets.append((parts[:-1], parts[-1]))
+    return targets
+
+
+def _is_legacy_flat_skill(path: Path, search_root: Path) -> bool:
+    """True when *path* is a standalone legacy flat ``.md`` skill file under *search_root*."""
+    return (
+        path.is_file()
+        and path.name != "SKILL.md"
+        and not _is_skill_support_path(path)
+        and not _is_package_owned_markdown(path, search_root)
+    )
+
+
+def _direct_skill_matches(direct_path: Path, search_root: Path) -> list[tuple[Optional[Path], Path]]:
+    """Direct directory (``<path>/SKILL.md``) or fallback legacy flat ``.md`` match for *direct_path*."""
+    if not _is_skill_support_path(direct_path) and direct_path.is_dir() and (direct_path / "SKILL.md").exists():
+        return [(direct_path, direct_path / "SKILL.md")]
+    flat = direct_path if direct_path.suffix == ".md" else direct_path.parent / f"{direct_path.name}.md"
+    if _is_legacy_flat_skill(flat, search_root):
+        return [(None, flat)]
+    return []
+
+
+def _skill_matches_targets(
+    found_skill_md: Path,
+    search_dir: Path,
+    name: str,
+    category_targets: list[tuple[tuple[str, ...], str]],
+) -> bool:
+    """True when *found_skill_md* matches *name* (bare) or a category-scoped target."""
+    targets = (
+        [leaf for cat, leaf in category_targets
+         if found_skill_md.relative_to(search_dir).parts[:-2] == cat]
+        if category_targets else [name]
+    )
+    return bool(targets) and (
+        found_skill_md.parent.name in targets
+        or _safe_frontmatter(found_skill_md).get("name") in targets
+    )
+
+
 def _collect_skill_candidates(name, local_category_name, all_dirs):
     """ALL (skill_dir, skill_md) candidates across every dir and lookup strategy (direct path,
     recursive by dir / frontmatter name, legacy flat <name>.md), deduped by resolved path.
@@ -434,29 +522,45 @@ def _collect_skill_candidates(name, local_category_name, all_dirs):
             seen_md.add(key)
             candidates.append((sd, smd))
 
-    def _record_direct(direct_path: Path, search_root: Path) -> None:  # "mlops/axolotl" / "axolotl" or its flat .md sibling
-        flat = direct_path.with_suffix(".md")
-        if not _is_skill_support_path(direct_path) and direct_path.is_dir() and (direct_path / "SKILL.md").exists():
-            _record(direct_path, direct_path / "SKILL.md")
-        elif (flat.exists() and not _is_skill_support_path(flat)
-              and not _is_package_owned_markdown(flat, search_root)):
-            _record(None, flat)
-
+    category_targets = _category_lookup_targets(name, local_category_name)
+    direct_names = tuple(
+        direct for direct in (name if name and ":" not in name else None, local_category_name) if direct
+    )
+    # Pure read-only check before the tier-ordered loop so an exact relative-path lookup
+    # ("cat/news") suppresses categorized frontmatter-alias expansion without letting
+    # lower-tier direct hits claim `seen_md` before higher-tier symlinks.
+    skip_category_alias_scan = bool(
+        category_targets
+        and name
+        and ":" not in name
+        and any(_direct_skill_matches(search_dir / name, search_dir) for search_dir in all_dirs)
+    )
     for search_dir in all_dirs:
-        for direct in filter(None, (name, local_category_name)):  # "p:x" with no plugin p → "p/x"
-            _record_direct(search_dir / direct, search_dir)
+        for direct in direct_names:
+            for sd, smd in _direct_skill_matches(search_dir / direct, search_dir):
+                _record(sd, smd)
         # Recursive by directory name plus frontmatter `name:` — skills_list()
         # exposes the frontmatter name, so skill_view(name) must accept it too.
-        for found_skill_md in iter_skill_index_files(search_dir, "SKILL.md"):
-            if (found_skill_md.parent.name == name
-                    or _safe_frontmatter(found_skill_md).get("name") == name):
-                _record(found_skill_md.parent, found_skill_md)
-        # Legacy flat <name>.md anywhere under the dir. Markdown owned by an ancestor
-        # directory skill loads through file_path and must not shadow a real skill.
-        for found_md in search_dir.rglob(f"{name}.md"):
-            if (found_md.name != "SKILL.md" and not _is_skill_support_path(found_md)
-                    and not _is_package_owned_markdown(found_md, search_dir)):
-                _record(None, found_md)
+        # Categorized lookups ("cat:name", "cat/name", "cat/sub/name") scope the
+        # match to skills whose category path relative to search_dir matches,
+        # unless *name* already matched an exact relative path in any root.
+        if not skip_category_alias_scan:
+            for found_skill_md in iter_skill_index_files(search_dir, "SKILL.md"):
+                if _skill_matches_targets(found_skill_md, search_dir, name, category_targets):
+                    _record(found_skill_md.parent, found_skill_md)
+        # Legacy flat <name>.md discovery: bare names scan recursively; slash-categorized
+        # names ("cat/dup") check only the exact in-category flat file so a sibling flat .md
+        # still surfaces as an ambiguity while colon selectors ("cat:dup") keep their
+        # canonical directory preference. Markdown owned by an ancestor directory skill loads
+        # through file_path and must not shadow a real skill.
+        if not category_targets and _is_bare_skill_segment(name):
+            for found_md in search_dir.rglob(f"{name}.md"):
+                if _is_legacy_flat_skill(found_md, search_dir):
+                    _record(None, found_md)
+        elif category_targets and ":" not in name and not name.endswith(".md"):
+            exact_flat = search_dir / f"{name}.md"
+            if _is_legacy_flat_skill(exact_flat, search_dir):
+                _record(None, exact_flat)
     return candidates
 
 

@@ -459,6 +459,345 @@ class TestSkillView:
         assert result["name"] == "knowledge-brain"
 
 
+class TestSkillViewCategorizedFrontmatterName:
+    """Categorized lookups (cat:name, cat/name, cat/sub/name, cat/sub:name) resolve skills
+    whose directory name differs from frontmatter ``name:`` while enforcing category scoping."""
+
+    @staticmethod
+    def _write_aliased_skill(skills_dir: Path, category: str, dir_name: str, fm_name: str, body: str = "Body.") -> Path:
+        skill_dir = skills_dir / category / dir_name
+        skill_dir.mkdir(parents=True, exist_ok=True)
+        (skill_dir / "SKILL.md").write_text(
+            f"---\nname: {fm_name}\ndescription: Desc for {fm_name}.\n---\n\n{body}\n",
+            encoding="utf-8",
+        )
+        return skill_dir
+
+    @pytest.mark.parametrize("lookup", [
+        "openclaw-imports:opennews",
+        "openclaw-imports/opennews",
+        "openclaw-imports:opennews-mcp",
+        "openclaw-imports/opennews-mcp",
+        "opennews",
+    ])
+    def test_resolves_single_category_colon_and_slash_forms(self, tmp_path, lookup):
+        self._write_aliased_skill(tmp_path, "openclaw-imports", "opennews-mcp", "opennews", "OPENNEWS BODY")
+
+        with patch("tools.skills_tool.SKILLS_DIR", tmp_path):
+            result = json.loads(skill_view(lookup))
+
+        assert result["success"] is True, result
+        assert result["name"] == "opennews"
+        assert "OPENNEWS BODY" in result["content"]
+
+    @pytest.mark.parametrize("lookup", [
+        "mlops/cloud/modal-serverless-gpu",
+        "mlops/cloud:modal-serverless-gpu",
+        "mlops/cloud/modal",
+        "mlops/cloud:modal",
+    ])
+    def test_resolves_nested_category_slash_and_colon_forms(self, tmp_path, lookup):
+        self._write_aliased_skill(tmp_path, "mlops/cloud", "modal", "modal-serverless-gpu", "MODAL BODY")
+
+        with patch("tools.skills_tool.SKILLS_DIR", tmp_path):
+            result = json.loads(skill_view(lookup))
+
+        assert result["success"] is True, result
+        assert result["name"] == "modal-serverless-gpu"
+        assert "MODAL BODY" in result["content"]
+
+    @pytest.mark.parametrize("bad_lookup", [
+        "other-cat:opennews",
+        "other-cat/opennews",
+        "mlops/other:modal-serverless-gpu",
+        "mlops/other/modal-serverless-gpu",
+        "mlops:modal-serverless-gpu",
+        "mlops/modal-serverless-gpu",
+        "openclaw-imports:top-only",
+        "openclaw-imports/top-only",
+    ])
+    def test_category_scoping_rejects_wrong_or_parent_category(self, tmp_path, bad_lookup):
+        self._write_aliased_skill(tmp_path, "openclaw-imports", "opennews-mcp", "opennews", "OPENNEWS BODY")
+        self._write_aliased_skill(tmp_path, "mlops/cloud", "modal", "modal-serverless-gpu", "MODAL BODY")
+        top_dir = tmp_path / "top-dir"
+        top_dir.mkdir()
+        (top_dir / "SKILL.md").write_text("---\nname: top-only\ndescription: Top.\n---\nTOP BODY\n", encoding="utf-8")
+
+        with patch("tools.skills_tool.SKILLS_DIR", tmp_path):
+            result = json.loads(skill_view(bad_lookup))
+
+        assert result["success"] is False, result
+        assert "not found" in result["error"].lower()
+
+    @pytest.mark.parametrize("invalid_lookup", [
+        "bad.cat/sub:foo",
+        "mlops//cloud:foo",
+        "mlops/cloud:",
+        "mlops/cloud:a:b",
+        "plugin:mlops/cloud/sub:foo",
+        "mlops/cloud:sub/foo",
+        r"mlops/cloud:sub\foo",
+    ])
+    def test_nested_colon_rejects_invalid_namespace_segments(self, tmp_path, invalid_lookup):
+        self._write_aliased_skill(tmp_path, "mlops/cloud/sub", "foo-impl", "foo", "SHOULD NOT MATCH")
+        with patch("tools.skills_tool.SKILLS_DIR", tmp_path):
+            result = json.loads(skill_view(invalid_lookup))
+
+        assert result["success"] is False, result
+        assert "Invalid namespace" in result["error"]
+
+    @pytest.mark.parametrize("bad_lookup", ["cat:sub/foo", r"cat:sub\foo", "plugin:cat:sub/foo"])
+    def test_single_category_colon_does_not_expand_subpath_in_skill_part(self, tmp_path, bad_lookup):
+        self._write_aliased_skill(tmp_path, "cat/sub", "foo-impl", "foo", "NESTED ALIAS")
+        with patch("tools.skills_tool.SKILLS_DIR", tmp_path):
+            result = json.loads(skill_view(bad_lookup))
+
+        assert result["success"] is False, result
+        assert "not found" in result["error"].lower()
+
+    @pytest.mark.parametrize("lookup", ["cat:sub/foo", "plugin:cat:sub/foo"])
+    def test_single_category_colon_subpath_resolves_exact_legacy_path_only(self, tmp_path, lookup):
+        self._write_aliased_skill(tmp_path, "cat/sub", "foo-impl", "foo", "NESTED ALIAS")
+        self._write_aliased_skill(tmp_path, "cat/sub", "foo", "foo", "EXACT SUBPATH")
+        with patch("tools.skills_tool.SKILLS_DIR", tmp_path):
+            result = json.loads(skill_view(lookup))
+
+        assert result["success"] is True, result
+        assert "EXACT SUBPATH" in result["content"]
+        assert "NESTED ALIAS" not in result["content"]
+
+    @pytest.mark.parametrize("traversal_lookup", ["mlops/cloud:../secret", "cat:../secret", "plugin:cat:../secret"])
+    def test_nested_colon_rejects_traversal_in_skill_part(self, tmp_path, traversal_lookup):
+        with patch("tools.skills_tool.SKILLS_DIR", tmp_path):
+            result = json.loads(skill_view(traversal_lookup))
+
+        assert result["success"] is False, result
+        assert "traversal" in result["error"].lower()
+
+    def test_file_path_loading_via_categorized_frontmatter_name(self, tmp_path):
+        skill_dir = self._write_aliased_skill(tmp_path, "openclaw-imports", "opennews-mcp", "opennews")
+        refs = skill_dir / "references"
+        refs.mkdir()
+        (refs / "api.md").write_text("# OpenNews API\nToken guide.", encoding="utf-8")
+
+        with patch("tools.skills_tool.SKILLS_DIR", tmp_path):
+            result = json.loads(skill_view("openclaw-imports:opennews", file_path="references/api.md"))
+
+        assert result["success"] is True, result
+        assert "Token guide." in result["content"]
+
+    def test_same_tier_collision_within_same_category_refuses_and_exact_path_disambiguates(self, tmp_path):
+        self._write_aliased_skill(tmp_path, "openclaw-imports", "opennews-v1", "opennews", "V1 BODY")
+        self._write_aliased_skill(tmp_path, "openclaw-imports", "opennews-v2", "opennews", "V2 BODY")
+
+        with patch("tools.skills_tool.SKILLS_DIR", tmp_path):
+            colon_res = json.loads(skill_view("openclaw-imports:opennews"))
+            slash_res = json.loads(skill_view("openclaw-imports/opennews"))
+            exact_res = json.loads(skill_view("openclaw-imports/opennews-v1"))
+
+        assert colon_res["success"] is False
+        assert "Ambiguous" in colon_res["error"]
+        assert colon_res["load_names"] == ["openclaw-imports/opennews-v1", "openclaw-imports/opennews-v2"]
+        assert slash_res["success"] is False
+        assert "Ambiguous" in slash_res["error"]
+        assert exact_res["success"] is True
+        assert "V1 BODY" in exact_res["content"]
+
+    def test_exact_relative_path_disambiguates_over_aliased_sibling_in_same_category(self, tmp_path):
+        self._write_aliased_skill(tmp_path, "openclaw-imports", "opennews", "opennews", "DIRECT DIR")
+        self._write_aliased_skill(tmp_path, "openclaw-imports", "opennews-mcp", "opennews", "ALIASED DIR")
+
+        with patch("tools.skills_tool.SKILLS_DIR", tmp_path):
+            colon_res = json.loads(skill_view("openclaw-imports:opennews"))
+            direct_res = json.loads(skill_view("openclaw-imports/opennews"))
+            aliased_res = json.loads(skill_view("openclaw-imports/opennews-mcp"))
+
+        assert colon_res["success"] is False
+        assert "Ambiguous" in colon_res["error"]
+        assert direct_res["success"] is True
+        assert "DIRECT DIR" in direct_res["content"]
+        assert aliased_res["success"] is True
+        assert "ALIASED DIR" in aliased_res["content"]
+
+    def test_symlinked_category_dir_with_frontmatter_alias(self, tmp_path):
+        external_root = tmp_path / "repo"
+        skills_root = tmp_path / "skills"
+        skills_root.mkdir()
+
+        external_category = _symlink_category(skills_root, external_root, "linked")
+        self._write_aliased_skill(external_category.parent, "linked", "opennews-mcp", "opennews", "LINKED ALIAS")
+
+        with patch("tools.skills_tool.SKILLS_DIR", skills_root):
+            by_colon = json.loads(skill_view("linked:opennews"))
+            by_slash = json.loads(skill_view("linked/opennews"))
+
+        assert by_colon["success"] is True, by_colon
+        assert by_colon["name"] == "opennews"
+        assert "LINKED ALIAS" in by_colon["content"]
+        assert by_slash["success"] is True, by_slash
+        assert "LINKED ALIAS" in by_slash["content"]
+
+    def test_cross_tier_precedence_preserved_for_categorized_alias(self, tmp_path):
+        local_dir = tmp_path / "local"
+        external_dir = tmp_path / "external"
+        self._write_aliased_skill(local_dir, "openclaw-imports", "opennews-local", "opennews", "LOCAL WINS")
+        self._write_aliased_skill(external_dir, "openclaw-imports", "opennews-ext", "opennews", "EXTERNAL LOSES")
+
+        with (
+            patch("tools.skills_tool.SKILLS_DIR", local_dir),
+            patch("agent.skill_utils.get_external_skills_dirs", return_value=[external_dir]),
+        ):
+            result = json.loads(skill_view("openclaw-imports:opennews"))
+
+        assert result["success"] is True, result
+        assert "LOCAL WINS" in result["content"]
+        assert "EXTERNAL LOSES" not in result["content"]
+
+    def test_cross_root_same_tier_exact_path_disambiguates_and_colon_stays_ambiguous(self, tmp_path):
+        local_dir = tmp_path / "local"
+        local_dir.mkdir()
+        root_a = tmp_path / "ext-a"
+        root_b = tmp_path / "ext-b"
+        self._write_aliased_skill(root_a, "cat", "news", "news", "ROOT A EXACT")
+        self._write_aliased_skill(root_b, "cat", "news-import", "news", "ROOT B ALIAS")
+
+        with (
+            patch("tools.skills_tool.SKILLS_DIR", local_dir),
+            patch("agent.skill_utils.get_external_skills_dirs", return_value=[root_a, root_b]),
+        ):
+            exact_res = json.loads(skill_view("cat/news"))
+            colon_res = json.loads(skill_view("cat:news"))
+
+        assert exact_res["success"] is True, exact_res
+        assert "ROOT A EXACT" in exact_res["content"]
+        assert colon_res["success"] is False, colon_res
+        assert "Ambiguous" in colon_res["error"]
+        assert colon_res["load_names"] == ["cat/news", "cat/news-import"]
+
+    def test_cross_tier_exact_path_beats_higher_tier_alias_while_colon_prefers_higher_tier(self, tmp_path):
+        local_dir = tmp_path / "local"
+        external_dir = tmp_path / "external"
+        self._write_aliased_skill(local_dir, "cat", "news-import", "news", "LOCAL ALIAS")
+        self._write_aliased_skill(external_dir, "cat", "news", "news", "EXTERNAL EXACT")
+
+        with (
+            patch("tools.skills_tool.SKILLS_DIR", local_dir),
+            patch("agent.skill_utils.get_external_skills_dirs", return_value=[external_dir]),
+        ):
+            exact_res = json.loads(skill_view("cat/news"))
+            colon_res = json.loads(skill_view("cat:news"))
+
+        assert exact_res["success"] is True, exact_res
+        assert "EXTERNAL EXACT" in exact_res["content"]
+        assert colon_res["success"] is True, colon_res
+        assert "LOCAL ALIAS" in colon_res["content"]
+
+    def test_legacy_flat_md_stays_within_category_boundary(self, tmp_path):
+        stray_dir = tmp_path / "other" / "cat"
+        stray_dir.mkdir(parents=True)
+        (stray_dir / "news.md").write_text("---\nname: news\ndescription: Stray.\n---\nSTRAY FLAT\n", encoding="utf-8")
+
+        with patch("tools.skills_tool.SKILLS_DIR", tmp_path):
+            miss = json.loads(skill_view("cat/news"))
+            assert miss["success"] is False, miss
+            assert "not found" in miss["error"].lower()
+
+            self._write_aliased_skill(tmp_path, "cat", "news-import", "news", "IN-CATEGORY ALIAS")
+            aliased = json.loads(skill_view("cat/news"))
+            assert aliased["success"] is True, aliased
+            assert "IN-CATEGORY ALIAS" in aliased["content"]
+
+            flat_in_cat = tmp_path / "cat" / "news.md"
+            flat_in_cat.write_text("---\nname: news\ndescription: Direct flat.\n---\nDIRECT FLAT\n", encoding="utf-8")
+            direct_flat = json.loads(skill_view("cat/news"))
+            assert direct_flat["success"] is True, direct_flat
+            assert "DIRECT FLAT" in direct_flat["content"]
+
+    def test_symlinked_higher_tier_alias_preserves_tier_ownership_over_external_duplicate(self, tmp_path):
+        local_dir = tmp_path / "local"
+        external_dir = tmp_path / "external"
+        ext_news = external_dir / "news"
+        ext_news.mkdir(parents=True)
+        (ext_news / "SKILL.md").write_text(
+            "---\nname: news\ndescription: Primary news.\n---\n\nSYMLINKED NEWS\n",
+            encoding="utf-8",
+        )
+        local_cat = local_dir / "cat"
+        local_cat.mkdir(parents=True)
+        local_link = local_cat / "news-import"
+        try:
+            local_link.symlink_to(ext_news, target_is_directory=True)
+        except (OSError, NotImplementedError) as exc:
+            pytest.skip(f"symlinks unavailable in test environment: {exc}")
+        self._write_aliased_skill(external_dir, "other", "news-alt", "news", "EXTERNAL ALT")
+
+        with (
+            patch("tools.skills_tool.SKILLS_DIR", local_dir),
+            patch("agent.skill_utils.get_external_skills_dirs", return_value=[external_dir]),
+        ):
+            result = json.loads(skill_view("news"))
+
+        assert result["success"] is True, result
+        assert "SYMLINKED NEWS" in result["content"]
+        assert Path(result["skill_dir"]) == local_link
+
+    def test_dotted_flat_md_and_dir_vs_flat_collision_in_category(self, tmp_path):
+        cat_dir = tmp_path / "cat"
+        cat_dir.mkdir()
+        (cat_dir / "dotted.md").write_text(
+            "---\nname: dotted\ndescription: Base dotted.\n---\nWRONG DOTTED\n",
+            encoding="utf-8",
+        )
+        (cat_dir / "dotted.v2.md").write_text(
+            "---\nname: dotted.v2\ndescription: Dotted v2.\n---\nRIGHT DOTTED V2\n",
+            encoding="utf-8",
+        )
+        self._write_aliased_skill(tmp_path, "cat", "dup", "dup", "DIR DUP BODY")
+        (cat_dir / "dup.md").write_text(
+            "---\nname: dup\ndescription: Flat dup.\n---\nFLAT DUP BODY\n",
+            encoding="utf-8",
+        )
+
+        with patch("tools.skills_tool.SKILLS_DIR", tmp_path):
+            v2_res = json.loads(skill_view("cat/dotted.v2"))
+            v3_miss = json.loads(skill_view("cat/dotted.v3"))
+            bare_dup_res = json.loads(skill_view("dup"))
+            slash_dup_res = json.loads(skill_view("cat/dup"))
+            colon_dup_res = json.loads(skill_view("cat:dup"))
+            plugin_dup_res = json.loads(skill_view("plugin:cat:dup"))
+            flat_dup_res = json.loads(skill_view("cat/dup.md"))
+
+        assert v2_res["success"] is True, v2_res
+        assert "RIGHT DOTTED V2" in v2_res["content"]
+        assert "WRONG DOTTED" not in v2_res["content"]
+        assert v3_miss["success"] is False, v3_miss
+        assert "not found" in v3_miss["error"].lower()
+        assert bare_dup_res["success"] is False, bare_dup_res
+        assert "Ambiguous" in bare_dup_res["error"]
+        assert slash_dup_res["success"] is False, slash_dup_res
+        assert "Ambiguous" in slash_dup_res["error"]
+        assert colon_dup_res["success"] is True, colon_dup_res
+        assert "DIR DUP BODY" in colon_dup_res["content"]
+        assert plugin_dup_res["success"] is True, plugin_dup_res
+        assert "DIR DUP BODY" in plugin_dup_res["content"]
+        assert flat_dup_res["success"] is True, flat_dup_res
+        assert "FLAT DUP BODY" in flat_dup_res["content"]
+
+    def test_plugin_prefix_fallback_stays_exact_only_without_alias_expansion(self, tmp_path):
+        self._write_aliased_skill(tmp_path, "cat", "foo-import", "foo", "ALIAS ONLY")
+
+        with patch("tools.skills_tool.SKILLS_DIR", tmp_path):
+            miss = json.loads(skill_view("plugin:cat:foo"))
+            assert miss["success"] is False, miss
+            assert "not found" in miss["error"].lower()
+
+            self._write_aliased_skill(tmp_path, "cat", "foo", "foo", "EXACT FALLBACK")
+            exact = json.loads(skill_view("plugin:cat:foo"))
+            assert exact["success"] is True, exact
+            assert "EXACT FALLBACK" in exact["content"]
+            assert "ALIAS ONLY" not in exact["content"]
+
+
 class TestSkillViewSecureSetupOnLoad:
     def test_requests_missing_required_env_and_continues(self, tmp_path, monkeypatch):
         monkeypatch.delenv("TENOR_API_KEY", raising=False)

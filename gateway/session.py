@@ -1175,23 +1175,80 @@ class SessionStore(
         """
         return self._update_entry(session_key, lambda e: e.metadata.__setitem__(key, value))
 
-    def set_model_override(self, session_key: str, override: Optional[dict[str, Any]]) -> None:
-        """Persist (or clear, with ``None``) the /model override; non-secret keys only."""
+    def set_model_override(
+        self,
+        session_key: str,
+        override: Optional[dict[str, Any]],
+        *,
+        require_db: bool = False,
+    ) -> None:
+        """Persist (or clear, with ``None``) the /model override; non-secret keys only.
+
+        With ``require_db=True``, refuses to report success via the legacy JSON mirror when
+        ``state.db`` is attached and fails, and never short-circuits on an already-matching
+        in-memory entry so an outbox retry still flushes an earlier fallback-only write."""
         from dataclasses import replace
 
         cleaned = sanitize_model_override(override)
 
         with self._lock:
             entry = self._entry_locked(session_key)
-            if entry is None or entry.model_override == cleaned:
+            if entry is None or (not require_db and entry.model_override == cleaned):
                 return
             # Publish only after persistence so a failed clear remains retryable.
             data, generation = self._snapshot_routing_locked()
             # Snapshot reconciliation may replace the entry after database recovery.
             entry = self._entries[session_key]
             data[session_key] = replace(entry, model_override=cleaned).to_dict()
-            self._persist_routing_data(data, generation)
+            self._persist_routing_data(data, generation, require_db=require_db)
             entry.model_override = cleaned
+
+    def commit_model_override_atomically(
+        self,
+        session_key: str,
+        override: Optional[dict[str, Any]],
+        commit_fn,
+    ):
+        """Commit ``model_override`` together with a SQLite chat-pick receipt in one transaction.
+
+        Never holds ``_lock`` across SQLite I/O (so concurrent readers on the event loop never block)
+        and preserves the canonical ``_lock -> _save_lock`` lock order. While ``_save_lock`` is
+        released between the SQLite commit and updating ``self._entries``, ``_atomic_override_dirty``
+        prevents any racing whole-index ``_persist_routing_data`` from overwriting ``state.db`` with
+        a stale snapshot."""
+        cleaned = sanitize_model_override(override)
+        with self._lock:
+            self._reconcile_recovered_routing_locked()
+            scope = self._routing_scope()
+        with self._lazy("_save_lock", threading.Lock):
+            result, applied = commit_fn(scope, session_key, cleaned)
+            if applied:
+                self._lazy("_atomic_override_dirty", dict)[session_key] = cleaned
+        if applied:
+            with self._lock:
+                entry = self._entry_locked(session_key)
+                if entry is not None:
+                    entry.model_override = cleaned
+                    revision = self._next_routing_generation_locked()
+                    entry_json = json.dumps(entry.to_dict())
+                    data = self._entries_as_dicts()
+                else:
+                    revision = None
+                with self._lazy("_save_lock", threading.Lock):
+                    dirty = getattr(self, "_atomic_override_dirty", None)
+                    if isinstance(dirty, dict) and dirty.get(session_key) == cleaned:
+                        dirty.pop(session_key, None)
+                    if revision is not None:
+                        self._lazy("_fast_persisted_entries", dict)[session_key] = (revision, entry_json)
+                        if getattr(self, "_write_sessions_json", True):
+                            try:
+                                self._save_sessions_json(data)
+                            except Exception as exc:
+                                logger.warning(
+                                    "gateway.session: sessions.json mirror save failed after atomic pick commit: %s",
+                                    exc,
+                                )
+        return result, applied
 
     def set_session_yolo(self, session_key: str, enabled: Optional[bool]) -> bool:
         """Persist the lane's ``/yolo`` bypass (None: back to the launch policy); False when the key has no

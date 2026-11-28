@@ -130,10 +130,20 @@ class SQLiteSessionRuntimeRepository:
         with refused():
             return _runtime_picks.replace_deferred_pick(self._store.holder(), session_id, stored, dict(pick))
 
-    def commit_chat_pick(self, epoch: int, *, key: str, digest: str, session_id: str, params: ChatPickParams, result: Mapping[str, Any]) -> dict[str, Any]:
+    def commit_chat_pick(self, epoch: int, *, key: str, digest: str, session_id: str, params: ChatPickParams, result: Mapping[str, Any], route_override: tuple[str, str, Mapping[str, Any] | None] | None = None, pending_route_override: tuple[str, Mapping[str, Any] | None] | None = None) -> dict[str, Any]:
         with refused():
             return _runtime_picks.commit_chat_pick(self._store.holder(), epoch=epoch, key=key, digest=digest,
-                                                   session_id=session_id, params=_chat_params(params), result=dict(result))
+                                                   session_id=session_id, params=_chat_params(params), result=dict(result),
+                                                   route_override=route_override,
+                                                   pending_route_override=pending_route_override)
+
+    def pending_chat_pick_routes(self) -> list[tuple[str, str, int, dict[str, Any] | None]]:
+        with refused():
+            return _runtime_picks.pending_chat_pick_routes(self._store.holder())
+
+    def clear_pending_chat_pick_route(self, session_id: str, *, revision: int) -> None:
+        with refused():
+            _runtime_picks.clear_pending_chat_pick_route(self._store.holder(), session_id, revision=revision)
 
     def commit_refreshed_policy(self, epoch: int, *, session_id: str, old: Mapping[str, Any], new: Mapping[str, Any], generation: int) -> int:
         with refused():

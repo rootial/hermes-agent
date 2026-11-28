@@ -373,8 +373,21 @@ def _project_committed(authority, ref, operation, result):
         # Every viewer repaints its model, reasoning pill or workspace from the published policy,
         # as main's _emit_session_info did after the live change.
         from gateway.session_local import local_session_info
-        authority.sessions[ref.session_id].event_stream.publish(
-            ref.session_id, local_session_info(authority, ref), event_type='session.info')
+        stream = authority.sessions[ref.session_id].event_stream
+        epoch = getattr(authority, 'epoch', None)
+        generation = result.get('execution_generation')
+        if epoch is not None and generation is None and callable(getattr(authority, '_handle', None)):
+            generation = authority._handle(ref).execution_generation
+        lock = getattr(stream, 'lock', None)
+        with lock if lock is not None else nullcontext():
+            info = local_session_info(authority, ref)
+            if epoch is not None and generation is not None:
+                stream.publish(
+                    ref.session_id, info, event_type='session.info',
+                    execution={'authority_epoch': epoch, 'execution_generation': generation},
+                )
+            else:
+                stream.publish(ref.session_id, info, event_type='session.info')
     if operation == 'branch':
         from gateway.session_local_recovery import restore_local_session
         restore_local_session(authority, result['branched_session_id'])

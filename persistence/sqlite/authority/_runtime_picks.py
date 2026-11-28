@@ -3,6 +3,7 @@ policy commands a mutation commits, the policy operations a session picked and t
 session's policy."""
 
 import json
+import time
 
 from persistence.authority.runtime import parse_mutation
 from persistence.core.errors import AuthorityRefusal
@@ -10,6 +11,7 @@ from persistence.core.errors import AuthorityRefusal
 from ._runtime import _epoch, _json, replay_mutation_receipt
 
 DEFERRED_PICK_PREFIX = 'gateway.deferred_pick.v1.'
+PENDING_CHAT_PICK_ROUTE_PREFIX = 'gateway.chat_pick_route.v1.'
 
 
 def local_snapshot(holder, conn, session_id):
@@ -192,9 +194,12 @@ def prepare_chat_pick(holder, *, epoch, key, digest, session_id, params):
         return {'row': dict(_fenced_row(conn, session_id, params))}
 
 
-def commit_chat_pick(holder, *, epoch, key, digest, session_id, params, result):
-    """Bump the mount's revision and store *result* (plus the new revision) as the receipt, in one
-    write that re-checks the fences. Returns the committed receipt result."""
+def commit_chat_pick(holder, *, epoch, key, digest, session_id, params, result, route_override=None,
+                     pending_route_override=None):
+    """Bump the mount's revision, store *result* (plus the new revision) as the receipt, and
+    optionally update ``gateway_routing`` ``model_override`` (same-store) or record a durable
+    cross-store route outbox marker in one atomic write that re-checks the fences. Returns the
+    committed receipt result."""
     def write(conn):
         _epoch(conn, epoch)
         replay = replay_mutation_receipt(conn, key, digest)
@@ -206,8 +211,69 @@ def commit_chat_pick(holder, *, epoch, key, digest, session_id, params, result):
         committed = {**result, 'revision': revision}
         conn.execute('INSERT INTO state_meta(key,value) VALUES(?,?)',
                      (key, _json({'digest': digest, 'result': committed})))
+        if route_override is not None:
+            scope, route_key, model_override = route_override
+            existing = conn.execute(
+                'SELECT entry_json FROM gateway_routing WHERE scope=? AND session_key=?',
+                (scope, route_key),
+            ).fetchone()
+            if existing is not None:
+                entry = json.loads(existing[0])
+                if model_override:
+                    entry['model_override'] = dict(model_override)
+                else:
+                    entry.pop('model_override', None)
+                conn.execute(
+                    'UPDATE gateway_routing SET entry_json=?, updated_at=? WHERE scope=? AND session_key=?',
+                    (json.dumps(entry), time.time(), scope, route_key),
+                )
+        if pending_route_override is not None:
+            route_key, model_override = pending_route_override
+            conn.execute(
+                'INSERT INTO state_meta(key,value) VALUES(?,?) '
+                'ON CONFLICT(key) DO UPDATE SET value=excluded.value',
+                (PENDING_CHAT_PICK_ROUTE_PREFIX + session_id, _json({
+                    'route': route_key,
+                    'revision': revision,
+                    'model_override': dict(model_override) if model_override else None,
+                })),
+            )
         return committed
     return holder._execute_write(write)
+
+
+def pending_chat_pick_routes(holder):
+    """Return durable cross-store ``(session_id, route_key, revision, model_override)`` outbox rows."""
+    prefix = PENDING_CHAT_PICK_ROUTE_PREFIX
+    with holder._read_ctx() as conn:
+        rows = conn.execute(
+            'SELECT key, value FROM state_meta WHERE key LIKE ?', (prefix + '%',),
+        ).fetchall()
+    out = []
+    for row in rows:
+        record = json.loads(row['value'])
+        out.append((
+            row['key'][len(prefix):],
+            str(record['route']),
+            int(record['revision']),
+            record.get('model_override'),
+        ))
+    return out
+
+
+def clear_pending_chat_pick_route(holder, session_id, *, revision):
+    """Delete a cross-store route outbox row once flushed, only while its revision matches *revision*."""
+    meta_key = PENDING_CHAT_PICK_ROUTE_PREFIX + session_id
+
+    def write(conn):
+        row = conn.execute('SELECT value FROM state_meta WHERE key=?', (meta_key,)).fetchone()
+        if row is None:
+            return
+        record = json.loads(row[0])
+        if int(record.get('revision', -1)) == revision:
+            conn.execute('DELETE FROM state_meta WHERE key=?', (meta_key,))
+
+    holder._execute_write(write)
 
 
 def defer_pick(holder, *, epoch, key, digest, session_id, operation, principal_id, request_id, payload, shown=None):

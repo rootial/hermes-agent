@@ -166,7 +166,7 @@ class RuntimeMetaMixin:
         runtime = self._fenced_mount(authority, self._tables(), session_id, params)
         return SessionRuntimeState(revision=runtime["revision"], generation=runtime["generation"])
 
-    def commit_chat_pick(self, epoch: int, *, key: str, digest: str, session_id: str, params: ChatPickParams, result: Mapping[str, Any]) -> dict[str, Any]:
+    def commit_chat_pick(self, epoch: int, *, key: str, digest: str, session_id: str, params: ChatPickParams, result: Mapping[str, Any], route_override: tuple[str, str, Mapping[str, Any] | None] | None = None, pending_route_override: tuple[str, Mapping[str, Any] | None] | None = None) -> dict[str, Any]:
         committed = rows.encode(dict(result))
         state = self._state()
         with state.transaction() as staged:
@@ -179,7 +179,48 @@ class RuntimeMetaMixin:
             runtime["revision"] += 1
             committed["revision"] = runtime["revision"]
             staged.authority["meta"][key] = canonical_json({"digest": digest, "result": committed})
+            if route_override is not None:
+                from ..gateway.routing import StoredRoute
+                scope, route_key, model_override = route_override
+                routes = staged.scope.setdefault("routing", {}).setdefault(scope, {})
+                existing = routes.get(route_key)
+                if existing is not None:
+                    entry = json.loads(existing.text(route_key))
+                    if model_override:
+                        entry["model_override"] = dict(model_override)
+                    else:
+                        entry.pop("model_override", None)
+                    routes[route_key] = StoredRoute.of(route_key, json.dumps(entry))
+            if pending_route_override is not None:
+                route_key, model_override = pending_route_override
+                staged.authority["meta"]["gateway.chat_pick_route.v1." + session_id] = canonical_json({
+                    "route": route_key,
+                    "revision": runtime["revision"],
+                    "model_override": dict(model_override) if model_override else None,
+                })
             return committed
+
+    def pending_chat_pick_routes(self) -> list[tuple[str, str, int, dict[str, Any] | None]]:
+        prefix = "gateway.chat_pick_route.v1."
+        meta = self._state().snapshot["meta"]
+        out: list[tuple[str, str, int, dict[str, Any] | None]] = []
+        for k, raw in meta.items():
+            if not k.startswith(prefix):
+                continue
+            record = json.loads(raw) if isinstance(raw, str) else raw
+            out.append((k[len(prefix):], str(record["route"]), int(record["revision"]), record.get("model_override")))
+        return out
+
+    def clear_pending_chat_pick_route(self, session_id: str, *, revision: int) -> None:
+        key = "gateway.chat_pick_route.v1." + session_id
+        state = self._state()
+        with state.transaction() as staged:
+            raw = staged.authority["meta"].get(key)
+            if raw is None:
+                return
+            record = json.loads(raw) if isinstance(raw, str) else raw
+            if int(record.get("revision", -1)) == revision:
+                staged.authority["meta"].pop(key, None)
 
     def _picks_on(self, authority: Mapping[str, Any], session_id: str, before: Any = None) -> set[str]:
         """The policy operations picked on the session (before revision ``before`` when given): committed receipts plus the local receipt's ``picks``, else the picks inherited from the branch parent."""

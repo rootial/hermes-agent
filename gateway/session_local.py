@@ -448,12 +448,14 @@ def _resolve_session_effort_fields(
     ``session_runtime_view`` (yielding to ``policy.effective`` when ``follows_profile`` is set and an
     explicit ``tier_override`` is evaluated), and lazy LOCAL policies via ``policy.effective``.
     """
-    if (agent is None and policy is None and live.source is not None
-            and live.source.platform != Platform.LOCAL):
+    from gateway.session_messaging_picks import is_messaging_live, messaging_route_info
+    if policy is None and (
+        is_messaging_live(live)
+        or (agent is None and live.source is not None and live.source.platform != Platform.LOCAL)
+    ):
         if getattr(authority.runner, '_channel_override_for', None) is None:
             return {}
-        from gateway.session_messaging_picks import messaging_route_info
-        return messaging_route_info(authority.runner, live)
+        return messaging_route_info(authority.runner, live, tier_override=tier_override)
     use_agent = agent is not None and not (tier_override is not None and policy is not None and policy.follows_profile)
     if use_agent:
         from agent.voice_turn_route import session_runtime_view

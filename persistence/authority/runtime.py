@@ -561,8 +561,16 @@ class SessionRuntimeRepository(Protocol):
         """Store ``pick`` in canonical JSON as the slot while it still holds exactly ``stored``, and return that text whether or not it was stored: the caller's next compare token (gateway/session_deferred_pick.py:119-125). No epoch fence; an unencodable pick is ``invalid_params``."""
         ...
 
-    def commit_chat_pick(self, epoch: int, *, key: str, digest: str, session_id: str, params: ChatPickParams, result: Mapping[str, Any]) -> dict[str, Any]:
-        """Bump the mount's revision and store ``result`` plus that revision as the receipt, re-checking the fences; an exact retry returns its receipt."""
+    def commit_chat_pick(self, epoch: int, *, key: str, digest: str, session_id: str, params: ChatPickParams, result: Mapping[str, Any], route_override: tuple[str, str, Mapping[str, Any] | None] | None = None, pending_route_override: tuple[str, Mapping[str, Any] | None] | None = None) -> dict[str, Any]:
+        """Bump the mount's revision, store ``result`` plus that revision as the receipt, and optionally update ``gateway_routing`` ``model_override`` (same-store) or record a durable cross-store route outbox marker in one atomic write that re-checks the fences; an exact retry returns its receipt."""
+        ...
+
+    def pending_chat_pick_routes(self) -> list[tuple[str, str, int, dict[str, Any] | None]]:
+        """Durable cross-store ``(session_id, route_key, revision, model_override)`` outbox entries awaiting flush into the shared routing index."""
+        ...
+
+    def clear_pending_chat_pick_route(self, session_id: str, *, revision: int) -> None:
+        """Remove a cross-store route outbox marker once flushed, only while its recorded revision matches ``revision``."""
         ...
 
     def commit_refreshed_policy(self, epoch: int, *, session_id: str, old: Mapping[str, Any], new: Mapping[str, Any], generation: int) -> int:

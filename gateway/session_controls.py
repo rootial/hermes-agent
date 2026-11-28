@@ -748,19 +748,33 @@ class AuthorityConnection:
             if opening is not None:  # not fired (a refusal, a messaging lane, a history mount): nothing waits
                 opening.release()
         from gateway.session_connections import pending_connection
+        from gateway.session_messaging_picks import is_messaging_live
         from gateway.session_server_requests import open_requests
         history, display = list(snapshot.history), {}
         if params.get('display_projection'):
             # A micro-compaction merge stays in ``messages`` (an undo target); its originals are what shows.
             display['display_messages'] = display_projection(
                 [row for row in history if not model_only(row)], self.authority.profile_id)
+        transcript = await _resume_transcript(self.authority, ref, snapshot, history, omit)
+        revision = snapshot.handle.revision
+        execution_generation = snapshot.handle.execution_generation
+        if is_messaging_live(live):
+            # Lightweight standing-route projection for messaging chats, read atomically with
+            # current revision/generation after transcript I/O so a concurrent pick cannot leave
+            # Desktop with newer info paired with a regressed CAS revision.
+            from gateway.session_local import local_session_info
+            with live.event_stream.lock:
+                handle = self.authority._handle(snapshot.handle.ref)
+                revision = max(revision, handle.revision)
+                execution_generation = max(execution_generation, handle.execution_generation)
+                info = local_session_info(self.authority, snapshot.handle.ref)
         return {'session_id': ref.session_id, 'stored_session_id': ref.session_id,
-                **await _resume_transcript(self.authority, ref, snapshot, history, omit), **display,
+                **transcript, **display,
                 'running': snapshot.handle.execution_state == 'running',
                 'authority_epoch': snapshot.handle.authority_epoch,
                 'replay_epoch': snapshot.replay_epoch, 'last_sequence': snapshot.last_sequence,
-                'subscription_id': snapshot.subscription_id, 'revision': snapshot.handle.revision,
-                'execution_generation': snapshot.handle.execution_generation,
+                'subscription_id': snapshot.subscription_id, 'revision': revision,
+                'execution_generation': execution_generation,
                 'pending': [asdict(r) for r in snapshot.pending],
                 'prompts': list(snapshot.prompts), 'info': info,
                 'pending_connection': pending_connection(self.authority, ref.session_id),

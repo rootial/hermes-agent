@@ -625,7 +625,13 @@ class SessionPersistenceMixin:
         self._reconcile_recovered_routing_locked()
         return self._entries_as_dicts(), self._next_routing_generation_locked()
 
-    def _persist_routing_data(self, data: dict[str, Any], generation: int) -> None:
+    def _persist_routing_data(
+        self,
+        data: dict[str, Any],
+        generation: int,
+        *,
+        require_db: bool = False,
+    ) -> None:
         """Serialize all whole-index writers through one durable write lock."""
         with self._lazy("_save_lock", threading.Lock):
             if generation <= getattr(self, "_persisted_routing_generation", 0):
@@ -637,6 +643,11 @@ class SessionPersistenceMixin:
                 for key, (revision, entry_json) in fast_persisted.items():
                     if revision > generation:
                         data[key] = json.loads(entry_json)
+            atomic_dirty = getattr(self, "_atomic_override_dirty", None)
+            if atomic_dirty:
+                for key, cleaned_override in atomic_dirty.items():
+                    if key in data and isinstance(data[key], dict):
+                        data[key] = self._fold_atomic_override(data[key], cleaned_override)
             db_saved = False
             store = self._routing_persistence
             if store is not None:
@@ -649,7 +660,12 @@ class SessionPersistenceMixin:
                     if retired:
                         data = {k: v for k, v in data.items() if k not in retired}
                 except Exception as exc:
+                    if require_db:
+                        raise
                     logger.warning("gateway.session: state.db routing save failed: %s", exc)
+            elif require_db and self._pinned_db() is _DB_UNPINNED:
+                from persistence import StoreUnavailable
+                raise StoreUnavailable("gateway.session: authoritative state.db routing store is unavailable")
             if getattr(self, "_write_sessions_json", True) or not db_saved:
                 try:
                     self._save_sessions_json(data)
@@ -667,6 +683,16 @@ class SessionPersistenceMixin:
             if fast_persisted:
                 for key in [k for k, (rev, _) in fast_persisted.items() if rev <= generation]:
                     del fast_persisted[key]
+
+    @staticmethod
+    def _fold_atomic_override(entry_dict: dict[str, Any], cleaned_override: Optional[dict[str, Any]]) -> dict[str, Any]:
+        """Overlay a just-committed atomic ``model_override`` onto a snapshotted routing entry."""
+        entry_copy = dict(entry_dict)
+        if cleaned_override:
+            entry_copy["model_override"] = dict(cleaned_override)
+        else:
+            entry_copy.pop("model_override", None)
+        return entry_copy
 
     def _save_sessions_json(self, data: dict[str, Any]) -> None:
         """Write the legacy sessions.json mirror of the routing index (atomic + fsync)."""
@@ -707,6 +733,10 @@ class SessionPersistenceMixin:
                     persisted = fast_persisted.get(session_key)
                     if persisted is not None and persisted[0] >= revision:
                         return
+                    atomic_dirty = getattr(self, "_atomic_override_dirty", None)
+                    if atomic_dirty and session_key in atomic_dirty:
+                        entry_json = json.dumps(
+                            self._fold_atomic_override(json.loads(entry_json), atomic_dirty[session_key]))
                     store.routing.upsert_routing_entry(session_key, entry_json, routing_scope=self._routing_scope())
                     fast_persisted[session_key] = (revision, entry_json)
                 return

@@ -361,6 +361,94 @@ class TestWeixinFormatting:
         assert all(len(line) <= weixin.WEIXIN_COPY_LINE_WIDTH for line in formatted.splitlines())
         assert " ".join(formatted.split()) == " ".join(content.split())
 
+    def test_format_message_sanitizes_currency_dollars_and_bold_parens_for_weixin(self):
+        adapter = _make_adapter()
+
+        content = (
+            "1. **高控盘且 OI 创回调后新高**：币安单所 OI 达 **1,511 万枚 EVAA（约 $4,050 万）**，"
+            "Bybit 另有 320 万枚（$862 万），合计超过流通盘 2 倍。"
+        )
+        formatted = adapter.format_message(content)
+
+        assert "$" not in formatted
+        assert "**1,511 万枚 EVAA**（约 USD 4,050 万）" in formatted
+        assert "（USD 862 万）" in formatted
+        assert adapter.format_message(formatted) == formatted
+
+    def test_format_message_normalizes_bold_punctuation_boundaries_and_preserves_links(self):
+        adapter = _make_adapter()
+
+        content = (
+            "**核心结论：**达到**（约 $4,050 万）**水平，属于**“高控盘”**状态，"
+            "涨幅达**+15.2%**左右，请看**[EVAA 研报](https://example.com/a**b?x=$1)**。"
+        )
+        formatted = adapter.format_message(content)
+
+        assert formatted == (
+            "**核心结论**：达到（**约 USD 4,050 万**）水平，属于“**高控盘**”状态，"
+            "涨幅达 **+15.2%** 左右，请看 **[EVAA 研报](https://example.com/a**b?x=$1)**。"
+        )
+        assert adapter.format_message(formatted) == formatted
+
+    def test_format_message_wraps_without_splitting_bold_spans(self):
+        adapter = _make_adapter()
+
+        content = "A " * 55 + "**1,511 万枚 EVAA 核心持仓数据** " + "B " * 20
+        formatted = adapter.format_message(content)
+        lines = formatted.splitlines()
+
+        assert len(lines) >= 2
+        assert any("**1,511 万枚 EVAA 核心持仓数据**" in line for line in lines)
+        assert all(line.count("**") % 2 == 0 for line in lines)
+        assert adapter.format_message(formatted) == formatted
+
+    def test_format_message_strips_unmatched_bold_but_preserves_code_rules_and_bullets(self):
+        adapter = _make_adapter()
+
+        content = (
+            "这是 **未闭合加粗 文本\n"
+            "**悬空开头 **完整加粗** 结束\n"
+            "空格 ** 坏加粗 ** 结束\n"
+            "代码 `$4,050` 和 `**raw**` 与 $HOME 与 \\$200 与 HK$5.20\n"
+            "***\n"
+            "* 列表项 2 * 3 = 6\n"
+            "```python\n"
+            "price = '$4,050'\n"
+            "banner = '**raw'\n"
+            "```"
+        )
+        formatted = adapter.format_message(content)
+        lines = formatted.splitlines()
+
+        assert lines[0] == "这是 未闭合加粗 文本"
+        assert lines[1] == "悬空开头 **完整加粗** 结束"
+        assert "**" not in lines[2]
+        assert "`$4,050`" in lines[3] and "`**raw**`" in lines[3]
+        assert "$HOME" in lines[3] and "\\$200" in lines[3] and "HKD 5.20" in lines[3]
+        assert lines[4] == "***"
+        assert lines[5] == "* 列表项 2 * 3 = 6"
+        assert "price = '$4,050'" in formatted
+        assert "banner = '**raw'" in formatted
+        assert adapter.format_message(formatted) == formatted
+
+    def test_format_message_preserves_cjk_prose_and_keeps_list_markers_attached(self):
+        adapter = _make_adapter()
+
+        content = (
+            "1. **messaging-output-formatting**（[SKILL.md](file:///Users/demo/.hermes/profiles/owl/skills/"
+            "productivity/messaging-output-formatting/SKILL.md)）：新增微信 Markdown 避坑条目，记录了避免裸写"
+            "美元符号触发公式解析、将括号与标点移出加粗外、防止折行切断加粗，以及维护 `format_message()` 幂等性。\n"
+            "2. " + "x" * 130 + " tail words"
+        )
+        formatted = adapter.format_message(content)
+        lines = formatted.splitlines()
+
+        assert lines[0].startswith("1. **messaging-output-formatting**")
+        assert "新增微信 Markdown 避坑条目" in lines[0]
+        assert lines[1].startswith("2. " + "x" * 130)
+        assert not any(line.strip() in {"1.", "2."} for line in lines)
+        assert adapter.format_message(formatted) == formatted
+
 
 class TestWeixinChunking:
 

@@ -4,7 +4,7 @@ encrypted CDN; ``qr_login`` backs the gateway setup wizard."""
 
 from __future__ import annotations
 
-import asyncio, base64, contextlib, hashlib, json, logging, mimetypes, os, re, secrets, tempfile, textwrap, time, uuid
+import asyncio, base64, contextlib, hashlib, json, logging, mimetypes, os, re, secrets, tempfile, textwrap, time, unicodedata, uuid
 from dataclasses import replace
 from datetime import datetime
 from functools import partial
@@ -83,6 +83,29 @@ _LIVE_ADAPTERS: dict[str, Any] = {}
 _HEADER_RE = re.compile(r"^(#{1,6})\s+(.+?)\s*$")
 _TABLE_RULE_RE = re.compile(r"^\s*\|?(?:\s*:?-{3,}:?\s*\|)+\s*:?-{3,}:?\s*\|?\s*$")
 _FENCE_RE = re.compile(r"^```([^\n`]*)\s*$")
+_THEMATIC_BREAK_RE = re.compile(r"^\s*(?:(\*[ \t]*){3,}|(-[ \t]*){3,}|(_[ \t]*){3,})$")
+_INLINE_CODE_RE = re.compile(r"(`+)(?!`)(.+?)(?<!`)\1")
+_MD_LINK_URL_RE = re.compile(r"(\[[^\]]*\]\()([^)\s]+)(\))")
+_BARE_URL_RE = re.compile(r"https?://[^\s<>)\]'\"，。；：！？）》】」』]+")
+_WEIXIN_CURRENCY_PATTERNS = (
+    (re.compile(r"(?<![\\$\w])HK\$(?=\d)"), "HKD "),
+    (re.compile(r"(?<![\\$\w])NT\$(?=\d)"), "TWD "),
+    (re.compile(r"(?<![\\$\w])(?:USD\s*|US)\$(?=\d)"), "USD "),
+    (re.compile(r"(?<![\\$\w])\$(?=\d)"), "USD "),
+)
+_WEIXIN_BOLD_SPAN_RE = re.compile(r"(?<!\*)\*\*(?!\*|\s)((?:(?!\*\*).)*?(?<!\s))(?<!\*)\*\*(?!\*)")
+_WEIXIN_WRAP_PROTECT_RE = re.compile(
+    r"`+[^`\n]+`+|\[[^\]]+\]\([^)\s]+\)|(?<!\*)\*\*(?!\*|\s)(?:(?!\*\*).)*?(?<!\s)(?<!\*)\*\*(?!\*)"
+)
+_WEIXIN_MD_LINK_VISIBLE_RE = re.compile(r"\[([^\]]*)\]\([^)\s]+\)")
+_WEIXIN_LIST_PREFIX_RE = re.compile(r"^(\s*(?:[-*+]|\d+[.)]|>+))([ \t]+)")
+_WEIXIN_CJK_CHAR_RE = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]")
+_WEIXIN_WRAP_SPACE_SENTINEL = "\ue000"
+_WEIXIN_PAIRED_WRAPPERS = {
+    "（": "）", "(": ")", "“": "”", "‘": "’",
+    "《": "》", "【": "】", "「": "」", "『": "』", "[": "]",
+}
+_WEIXIN_TRAILING_BOLD_PUNCT = frozenset("：:，,、；;。！？!?")
 
 
 def _is_stale_session_ret(ret: Optional[int], errcode: Optional[int], errmsg: Optional[str]) -> bool:
@@ -493,20 +516,268 @@ def _normalize_markdown_blocks(content: str) -> str:
     return "\n".join(result).strip()
 
 
+def _is_md_punct(ch: str) -> bool:
+    return bool(ch) and unicodedata.category(ch)[0] in ("P", "S")
+
+
+def _is_left_flanking(text: str, pos: int, length: int) -> bool:
+    if pos + length >= len(text):
+        return False
+    after = text[pos + length]
+    if after.isspace():
+        return False
+    if not _is_md_punct(after):
+        return True
+    before = text[pos - 1] if pos > 0 else ""
+    return not before or before.isspace() or _is_md_punct(before)
+
+
+def _is_right_flanking(text: str, pos: int, length: int) -> bool:
+    if pos <= 0:
+        return False
+    before = text[pos - 1]
+    if before.isspace():
+        return False
+    if not _is_md_punct(before):
+        return True
+    after = text[pos + length] if pos + length < len(text) else ""
+    return not after or after.isspace() or _is_md_punct(after)
+
+
+def _is_fully_wrapped(text: str, left: str, right: str) -> bool:
+    if len(text) < 2 or text[0] != left or text[-1] != right:
+        return False
+    if left == right:
+        return text.count(left) == 2
+    depth = 0
+    for idx, ch in enumerate(text):
+        if ch == left:
+            depth += 1
+        elif ch == right:
+            depth -= 1
+            if depth < 0 or (depth == 0 and idx < len(text) - 1):
+                return False
+    return depth == 0
+
+
+def _split_trailing_paren_note(text: str) -> tuple[str, str]:
+    for left, right in (("（", "）"), ("(", ")")):
+        if not text.endswith(right):
+            continue
+        depth = 0
+        open_idx = -1
+        for idx in range(len(text) - 1, -1, -1):
+            ch = text[idx]
+            if ch == right:
+                depth += 1
+            elif ch == left:
+                depth -= 1
+                if depth == 0:
+                    open_idx = idx
+                    break
+        if open_idx > 0:
+            prefix = text[:open_idx]
+            suffix = text[open_idx:]
+            if (left == "(" and prefix.endswith("]")) or left in prefix:
+                continue
+            if prefix.endswith(" ") and prefix.strip():
+                prefix = prefix[:-1]
+                suffix = " " + suffix
+            if prefix.strip():
+                return prefix, suffix
+    return text, ""
+
+
+def _protect_weixin_inline_spans(line: str) -> tuple[str, list[str]]:
+    saved: list[str] = []
+
+    def _stash(val: str) -> str:
+        idx = len(saved)
+        saved.append(val)
+        return f"\ue001{idx}\ue002"
+
+    line = _INLINE_CODE_RE.sub(lambda m: _stash(m.group(0)), line)
+    line = _MD_LINK_URL_RE.sub(lambda m: f"{m.group(1)}{_stash(m.group(2))}{m.group(3)}", line)
+    line = _BARE_URL_RE.sub(lambda m: _stash(m.group(0)), line)
+    return line, saved
+
+
+def _restore_weixin_inline_spans(line: str, saved: list[str]) -> str:
+    for idx in range(len(saved) - 1, -1, -1):
+        line = line.replace(f"\ue001{idx}\ue002", saved[idx])
+    return line
+
+
+def _sanitize_weixin_currency_line(line: str) -> str:
+    for pattern, repl in _WEIXIN_CURRENCY_PATTERNS:
+        line = pattern.sub(repl, line)
+    return line
+
+
+def _normalize_weixin_bold_line(line: str) -> str:
+    def _rewrite(match: re.Match[str]) -> str:
+        inner = match.group(1)
+        start, end = match.span()
+        before_ch = line[start - 1] if start > 0 else ""
+        after_ch = line[end] if end < len(line) else ""
+
+        core = inner.strip()
+        if not core:
+            return ""
+
+        prefix_out = ""
+        suffix_out = ""
+        while core:
+            right = _WEIXIN_PAIRED_WRAPPERS.get(core[0])
+            if right and _is_fully_wrapped(core, core[0], right):
+                prefix_out += core[0]
+                suffix_out = right + suffix_out
+                core = core[1:-1].strip()
+                continue
+            if core[-1] in _WEIXIN_TRAILING_BOLD_PUNCT:
+                suffix_out = core[-1] + suffix_out
+                core = core[:-1].rstrip()
+                continue
+            head, paren_note = _split_trailing_paren_note(core)
+            if paren_note:
+                suffix_out = paren_note + suffix_out
+                core = head.rstrip()
+                continue
+            break
+
+        if not core:
+            return f"{prefix_out}{suffix_out}"
+
+        pad_left = (
+            " "
+            if not prefix_out and before_ch and not before_ch.isspace() and not _is_md_punct(before_ch) and _is_md_punct(core[0])
+            else ""
+        )
+        pad_right = (
+            " "
+            if not suffix_out and after_ch and not after_ch.isspace() and not _is_md_punct(after_ch) and _is_md_punct(core[-1])
+            else ""
+        )
+        return f"{prefix_out}{pad_left}**{core}**{pad_right}{suffix_out}"
+
+    return _WEIXIN_BOLD_SPAN_RE.sub(_rewrite, line)
+
+
+def _strip_unmatched_weixin_bold_line(line: str) -> str:
+    line = re.sub(r"(?<!\*)\*{4}(?!\*)", "", line)
+    triple_matches = list(re.finditer(r"(?<!\*)\*\*\*(?!\*)", line))
+    if len(triple_matches) % 2 == 1:
+        s, e = triple_matches[-1].span()
+        line = line[:s] + line[e:]
+
+    double_matches = list(re.finditer(r"(?<!\*)\*\*(?!\*)", line))
+    if not double_matches:
+        return line
+
+    remove_spans: list[tuple[int, int]] = []
+    open_match: Optional[re.Match[str]] = None
+    for m in double_matches:
+        pos = m.start()
+        left_ok = _is_left_flanking(line, pos, 2)
+        right_ok = _is_right_flanking(line, pos, 2)
+        if open_match is None:
+            if left_ok:
+                open_match = m
+            else:
+                remove_spans.append(m.span())
+        else:
+            if right_ok and m.start() > open_match.end():
+                open_match = None
+            elif left_ok:
+                remove_spans.append(open_match.span())
+                open_match = m
+            else:
+                remove_spans.append(m.span())
+    if open_match is not None:
+        remove_spans.append(open_match.span())
+
+    for s, e in sorted(remove_spans, reverse=True):
+        line = line[:s] + line[e:]
+    return line
+
+
+def _sanitize_weixin_markdown(content: str) -> str:
+    """Prevent WeChat Markdown parser pitfalls: currency ``$`` math-span capture and bold punctuation boundaries."""
+    if not content:
+        return content
+    result: list[str] = []
+    for line, is_fence, in_code_block in _walk_markdown_lines(content):
+        stripped = line.strip()
+        if is_fence or in_code_block or not stripped or _TABLE_RULE_RE.match(stripped) or _THEMATIC_BREAK_RE.match(stripped):
+            result.append(line)
+            continue
+        protected, saved = _protect_weixin_inline_spans(line)
+        protected = _sanitize_weixin_currency_line(protected)
+        protected = _normalize_weixin_bold_line(protected)
+        result.append(_restore_weixin_inline_spans(protected, saved))
+    return "\n".join(result)
+
+
+def _strip_unmatched_weixin_bold(content: str) -> str:
+    """Final safety net: strip any remaining unclosed or non-flanking ``**`` so WeChat never displays raw asterisks."""
+    if not content:
+        return content
+    result: list[str] = []
+    for line, is_fence, in_code_block in _walk_markdown_lines(content):
+        stripped = line.strip()
+        if is_fence or in_code_block or not stripped or _TABLE_RULE_RE.match(stripped) or _THEMATIC_BREAK_RE.match(stripped):
+            result.append(line)
+            continue
+        protected, saved = _protect_weixin_inline_spans(line)
+        protected = _strip_unmatched_weixin_bold_line(protected)
+        result.append(_restore_weixin_inline_spans(protected, saved))
+    return "\n".join(result)
+
+
+def _weixin_visible_line(line: str) -> str:
+    return _WEIXIN_MD_LINK_VISIBLE_RE.sub(r"\1", line)
+
+
+def _is_cjk_prose_line(visible: str) -> bool:
+    non_ws = sum(1 for ch in visible if not ch.isspace())
+    if not non_ws:
+        return False
+    cjk_count = len(_WEIXIN_CJK_CHAR_RE.findall(visible))
+    return cjk_count >= 8 and (cjk_count / non_ws) >= 0.2
+
+
 def _wrap_copy_friendly_lines_for_weixin(content: str) -> str:
-    """Wrap long display lines that are hard to copy in WeChat clients (not code/table lines)."""
+    """Wrap long display lines that are hard to copy in WeChat clients without splitting bold/code/link spans."""
     if not content:
         return content
     wrapped: list[str] = []
     for line, is_fence, in_code_block in _walk_markdown_lines(content):
         stripped = line.strip()
-        keep = is_fence or in_code_block or len(line) <= WEIXIN_COPY_LINE_WIDTH or not stripped or stripped.startswith("|")
+        visible = _weixin_visible_line(line)
+        keep = (
+            is_fence
+            or in_code_block
+            or len(visible) <= WEIXIN_COPY_LINE_WIDTH
+            or not stripped
+            or stripped.startswith("|")
+            or _is_cjk_prose_line(visible)
+        )
         if keep or _TABLE_RULE_RE.match(stripped):
             wrapped.append(line)
         else:
-            wrapped.extend(textwrap.wrap(
-                line, width=WEIXIN_COPY_LINE_WIDTH, break_long_words=False, break_on_hyphens=False, replace_whitespace=False,
-                drop_whitespace=True) or [line])
+            protected = _WEIXIN_WRAP_PROTECT_RE.sub(
+                lambda m: m.group(0).replace(" ", _WEIXIN_WRAP_SPACE_SENTINEL), line
+            )
+            protected = _WEIXIN_LIST_PREFIX_RE.sub(
+                lambda m: m.group(1) + m.group(2).replace(" ", _WEIXIN_WRAP_SPACE_SENTINEL),
+                protected,
+                count=1,
+            )
+            parts = textwrap.wrap(
+                protected, width=WEIXIN_COPY_LINE_WIDTH, break_long_words=False, break_on_hyphens=False,
+                replace_whitespace=False, drop_whitespace=True,
+            ) or [protected]
+            wrapped.extend(part.replace(_WEIXIN_WRAP_SPACE_SENTINEL, " ") for part in parts)
     return "\n".join(wrapped).strip()
 
 
@@ -1495,7 +1766,12 @@ class WeixinAdapter(OwnAccessPolicyMixin, BasePlatformAdapter):
         return {"name": chat_id, "type": "group" if chat_id.endswith("@chatroom") else "dm", "chat_id": chat_id}
 
     def format_message(self, content: Optional[str]) -> str:
-        return "" if content is None else _wrap_copy_friendly_lines_for_weixin(_normalize_markdown_blocks(content))
+        if content is None:
+            return ""
+        normalized = _normalize_markdown_blocks(content)
+        sanitized = _sanitize_weixin_markdown(normalized)
+        wrapped = _wrap_copy_friendly_lines_for_weixin(sanitized)
+        return _strip_unmatched_weixin_bold(wrapped)
 
 
 async def _deliver_direct(

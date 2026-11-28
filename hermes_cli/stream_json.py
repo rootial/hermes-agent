@@ -88,11 +88,28 @@ class StreamJsonEmitter:
         """Write the terminal ``result`` record (once) and return the process exit code it reports."""
         data = result if isinstance(result, dict) else {"final_response": "" if result is None else str(result)}
         exit_code = exit_code or (1 if data.get("failed") else 0)
+        raw_ctx = data.get("context_tokens")
+        if raw_ctx is None:
+            raw_ctx = data.get("last_prompt_tokens")
+        context_tokens = (
+            max(0, int(raw_ctx))
+            if isinstance(raw_ctx, (int, float)) and not isinstance(raw_ctx, bool)
+            else 0
+        )
+        tokens_payload: dict[str, int] = {
+            "input": data.get("input_tokens") or 0,
+            "output": data.get("output_tokens") or 0,
+            "total": data.get("total_tokens") or 0,
+            "cache_read": data.get("cache_read_tokens") or 0,
+            "cache_write": data.get("cache_write_tokens") or 0,
+            "context": context_tokens,
+        }
+        raw_ctx_len = data.get("context_length")
+        if isinstance(raw_ctx_len, (int, float)) and not isinstance(raw_ctx_len, bool) and int(raw_ctx_len) > 0:
+            tokens_payload["context_length"] = int(raw_ctx_len)
         payload = {"type": "result", "session_id": session_id or self._session_id, "exit_code": exit_code,
                    "text": data.get("final_response") or "",
-                   "tokens": {"input": data.get("input_tokens") or 0, "output": data.get("output_tokens") or 0,
-                              "total": data.get("total_tokens") or 0, "cache_read": data.get("cache_read_tokens") or 0,
-                              "cache_write": data.get("cache_write_tokens") or 0},
+                   "tokens": tokens_payload,
                    "duration_ms": int((time.time() - self._start) * 1000)}
         if data.get("error"):
             payload["error"] = str(data["error"])

@@ -39,7 +39,31 @@ def test_emitter_event_stream_is_valid_jsonl(capsys):
     assert events[7]["duration_ms"] == 500 and events[7]["output"].endswith("...") and len(events[7]["output"]) == 5003
     assert code == 1 and events[-1] == {**events[-1], "exit_code": 1, "error": "boom", "session_id": "s-1"}
     assert events[-1]["tokens"]["input"] == 3
+    assert events[-1]["tokens"]["context"] == 0
     assert all("timestamp" in e for e in events)
+
+
+def test_emitter_result_exposes_exact_context_tokens(capsys):
+    emitter = StreamJsonEmitter(model="test-model", session_id="s-ctx")
+    emitter.emit_result(
+        {
+            "final_response": "ok",
+            "input_tokens": 540000,
+            "output_tokens": 8000,
+            "last_prompt_tokens": 182345,
+            "context_length": 1000000,
+        },
+        exit_code=0,
+    )
+    res = _events(capsys)[-1]
+    assert res["tokens"]["input"] == 540000
+    assert res["tokens"]["context"] == 182345
+    assert res["tokens"]["context_length"] == 1000000
+
+    # Post-compaction -1 sentinel clamps safely to 0
+    emitter2 = StreamJsonEmitter(model="test-model", session_id="s-ctx-2")
+    emitter2.emit_result({"final_response": "ok", "last_prompt_tokens": -1}, exit_code=0)
+    assert _events(capsys)[-1]["tokens"]["context"] == 0
 
 
 def _run_stream_json_chat(monkeypatch, capsys, run_turn, credentials_ok=True):

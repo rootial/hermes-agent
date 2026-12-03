@@ -623,3 +623,106 @@ def test_explicit_search_inside_protected_dir_still_works(tmp_path, monkeypatch)
         assert content_res.error is None
         assert content_res.warning is None
         assert any("app.py" in m.path for m in content_res.matches)
+
+
+@pytest.mark.platforms("macos")
+@pytest.mark.skipif(os.geteuid() == 0, reason="root bypasses chmod 000")
+def test_real_rg_prunes_case_mismatched_home_on_apfs(tmp_path, monkeypatch):
+    """On case-insensitive APFS, when on-disk home is ``Alice`` while ``$HOME``
+    is spelled ``alice``, searching the parent directory must still prune
+    ``Alice/Library`` before opendir (zero stderr, zero skipped_paths)."""
+    users_dir = tmp_path / "Users"
+    on_disk_home = users_dir / "Alice"
+    lower_home = users_dir / "alice"
+    other_cwd = tmp_path / "other_cwd"
+    safe = on_disk_home / "safe"
+    protected_lib = on_disk_home / "Library"
+
+    other_cwd.mkdir(parents=True)
+    safe.mkdir(parents=True)
+    protected_lib.mkdir(parents=True)
+    if not lower_home.exists():
+        pytest.skip("requires case-insensitive filesystem")
+
+    (safe / "visible.txt").write_text("needle safe\n")
+    (protected_lib / "secret.txt").write_text("needle secret\n")
+
+    monkeypatch.setattr(file_operations, "_HOME", str(lower_home))
+    os.chmod(protected_lib, 0o000)
+
+    try:
+        ops = ShellFileOperations(LocalEnvironment(cwd=str(other_cwd)))
+
+        files_res, _, _ = _run_and_assert_unredirected_clean(
+            ops, lambda: ops.search("*.txt", path=str(users_dir), target="files")
+        )
+        assert files_res.error is None
+        assert files_res.skipped_paths == []
+        assert any("Alice/safe/visible.txt" in f for f in files_res.files)
+        assert all("secret.txt" not in f for f in files_res.files)
+
+        content_res, _, _ = _run_and_assert_unredirected_clean(
+            ops,
+            lambda: ops.search(
+                "needle", path=str(users_dir), target="content", file_glob="*"
+            ),
+        )
+        assert content_res.error is None
+        assert content_res.skipped_paths == []
+        matched = [m.path for m in content_res.matches]
+        assert any("Alice/safe/visible.txt" in p for p in matched)
+        assert all("secret.txt" not in p for p in matched)
+    finally:
+        os.chmod(protected_lib, 0o700)
+
+
+def test_macos_apfs_data_volume_exclusions_bidirectional():
+    """APFS Data-volume firmlink aliasing works bidirectionally whether $HOME is
+    spelled ``/Users/...`` or ``/System/Volumes/Data/Users/...``."""
+    for home in ("/Users/alice", "/System/Volumes/Data/Users/alice"):
+        fs_root = _macos_protected_search_exclusions("/", home=home, platform="darwin")
+        assert "Users/alice/Library" in fs_root
+        assert "System/Volumes/Data/Users/alice/Library" in fs_root
+
+        assert (
+            _macos_protected_search_exclusions(
+                "/Users/alice/Library", home=home, platform="darwin"
+            )
+            == []
+        )
+        assert (
+            _macos_protected_search_exclusions(
+                "/System/Volumes/Data/Users/alice/Library", home=home, platform="darwin"
+            )
+            == []
+        )
+
+
+@pytest.mark.platforms("macos")
+def test_macos_apfs_data_volume_exclusions_bidirectional_local_home():
+    """On a real macOS host with APFS firmlinks, both ``/Users/<user>`` and
+    ``/System/Volumes/Data/Users/<user>`` produce both root-relative exclusions."""
+    real_home = Path(os.path.realpath(str(Path.home())))
+    if len(real_home.parts) < 3 or real_home.parts[1] != "Users":
+        pytest.skip("requires /Users/<name> home directory")
+    data_home = Path("/System/Volumes/Data") / real_home.relative_to("/")
+    if not data_home.exists() or not os.path.samefile(real_home, data_home):
+        pytest.skip("requires APFS Data-volume firmlink for $HOME")
+
+    user_rel = real_home.relative_to("/").as_posix()
+    for home in (str(real_home), str(data_home)):
+        fs_root = _macos_protected_search_exclusions("/", home=home, platform="darwin")
+        assert f"{user_rel}/Library" in fs_root
+        assert f"System/Volumes/Data/{user_rel}/Library" in fs_root
+        assert (
+            _macos_protected_search_exclusions(
+                str(real_home / "Library"), home=home, platform="darwin"
+            )
+            == []
+        )
+        assert (
+            _macos_protected_search_exclusions(
+                str(data_home / "Library"), home=home, platform="darwin"
+            )
+            == []
+        )

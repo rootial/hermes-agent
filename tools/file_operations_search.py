@@ -34,30 +34,70 @@ def _safe_stat_identity(path: Path) -> Optional[tuple[int, int]]:
     return (st.st_dev, st.st_ino)
 
 
+def _canonical_macos_dir_path(path: Path) -> Optional[Path]:
+    """Return the on-disk canonical path for an existing macOS directory via F_GETPATH.
+
+    Resolves APFS case-insensitive spelling differences (e.g. ``alice`` -> ``Alice``)
+    that ``os.path.realpath`` preserves. Opens strictly ``path`` itself (never a
+    protected subdirectory).
+    """
+    if sys.platform != "darwin":
+        return None
+    import fcntl
+
+    getpath = getattr(fcntl, "F_GETPATH", None)
+    if getpath is None:
+        return None
+    flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
+    try:
+        fd = os.open(str(path), flags)
+    except OSError:
+        return None
+    try:
+        raw = fcntl.fcntl(fd, getpath, b"\0" * 1024)
+    except OSError:
+        return None
+    finally:
+        os.close(fd)
+    canonical = os.fsdecode(raw.split(b"\0", 1)[0])
+    return Path(canonical) if canonical else None
+
+
 def _macos_home_candidates(home_path: Path, home_id: Optional[tuple[int, int]]) -> list[Path]:
     """Candidate home roots whose ancestry should be pruned on macOS.
 
-    Uses the canonical ``realpath`` when local and includes the APFS Data-volume
-    alias (``/System/Volumes/Data/...``) when it resolves to the same directory
+    Uses the on-disk canonical ``F_GETPATH`` spelling plus ``realpath`` when
+    local, and bidirectionally includes the APFS Data-volume firmlink alias
+    (``/System/Volumes/Data/...`` <-> ``/...``) when validated by ``(st_dev, st_ino)``
     (or lexically for synthetic ``/Users/...`` paths).
     """
     candidates: list[Path] = []
     if home_id is not None:
+        canonical_home = _canonical_macos_dir_path(home_path)
+        if canonical_home is not None:
+            candidates.append(canonical_home)
         real_home = Path(os.path.realpath(str(home_path)))
         candidates.append(real_home)
-        if real_home.is_absolute() and not real_home.is_relative_to(_MACOS_APFS_DATA_PREFIX):
-            data_home = _MACOS_APFS_DATA_PREFIX / real_home.relative_to("/")
-            if _safe_stat_identity(data_home) == home_id:
-                candidates.append(data_home)
+        for base in list(dict.fromkeys(candidates)):
+            if not base.is_absolute():
+                continue
+            if base.is_relative_to(_MACOS_APFS_DATA_PREFIX):
+                if base == _MACOS_APFS_DATA_PREFIX:
+                    continue
+                alias = Path("/") / base.relative_to(_MACOS_APFS_DATA_PREFIX)
+            else:
+                alias = _MACOS_APFS_DATA_PREFIX / base.relative_to("/")
+            if _safe_stat_identity(alias) == home_id:
+                candidates.append(alias)
     else:
         candidates.append(home_path)
-        if (
-            home_path.is_absolute()
-            and not home_path.is_relative_to(_MACOS_APFS_DATA_PREFIX)
-            and len(home_path.parts) > 1
-            and home_path.parts[1] == "Users"
-        ):
-            candidates.append(_MACOS_APFS_DATA_PREFIX / home_path.relative_to("/"))
+        if home_path.is_absolute():
+            if home_path.is_relative_to(_MACOS_APFS_DATA_PREFIX):
+                stripped = Path("/") / home_path.relative_to(_MACOS_APFS_DATA_PREFIX)
+                if len(stripped.parts) > 1 and stripped.parts[1] == "Users":
+                    candidates.append(stripped)
+            elif len(home_path.parts) > 1 and home_path.parts[1] == "Users":
+                candidates.append(_MACOS_APFS_DATA_PREFIX / home_path.relative_to("/"))
     return list(dict.fromkeys(candidates))
 
 

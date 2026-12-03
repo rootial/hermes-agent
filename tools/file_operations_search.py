@@ -502,6 +502,64 @@ def _posix_roots(roots: list[str]) -> bool:
         not re.match(r"^[A-Za-z]:[\\/]", root) and "\\" not in root for root in roots)
 
 
+def _rg_dir_exclusion_glob(root: str, relative: str) -> str:
+    """Directory-node exclusion glob for ripgrep that prunes before ``opendir``.
+
+    ripgrep's ``--glob`` matches against the entry path constructed from the
+    search root operand (with any leading ``./`` stripped). A trailing ``/**``
+    matches only descendants and still ``opendir``s the directory itself, which
+    triggers macOS TCC prompts. Prefixing ``!/`` anchors the pattern to the
+    start of the entry path (yielding ``!//abs/dir/`` for absolute roots and
+    ``!/rel/dir/`` for relative roots) while the trailing ``/`` restricts the
+    match to directories so nested project folders with the same name stay
+    searchable.
+    """
+    prefix = root
+    while prefix.startswith("./"):
+        prefix = prefix[2:]
+    if prefix in {"", "."}:
+        entry = relative
+    else:
+        if len(prefix) > 1 and prefix.endswith("/"):
+            prefix = prefix[:-1]
+        entry = f"{prefix}{relative}" if prefix.endswith("/") else f"{prefix}/{relative}"
+    escaped = re.sub(r"([\\*?\[\]{}])", r"\\\1", entry)
+    return f"!/{escaped}/"
+
+
+def _rg_dir_exclusion_globs(root: str, relative: str, *, cwd: Optional[str] = None) -> list[str]:
+    """Directory-node exclusion globs for ripgrep that prune before ``opendir``.
+
+    ripgrep's ``OverrideBuilder`` strips its process ``cwd`` from ``entry.path()``
+    when ``cwd`` is a prefix, and otherwise matches against ``entry.path()`` as
+    constructed from the search root operand. Emitting the entry-path glob plus
+    (when ``cwd`` is an ancestor of an absolute entry) the ``cwd``-relative glob
+    covers both cases while staying strictly anchored to the protected directory
+    node (never matching nested project folders with the same name).
+    """
+    globs = [_rg_dir_exclusion_glob(root, relative)]
+    if cwd and posixpath.isabs(root):
+        entry_path = Path(os.path.normpath(_find_descendant_path(root, relative)))
+        for base in dict.fromkeys((os.path.normpath(cwd), os.path.realpath(cwd))):
+            try:
+                rel_to_cwd = entry_path.relative_to(Path(base))
+            except ValueError:
+                continue
+            if rel_to_cwd.parts:
+                cwd_glob = _rg_dir_exclusion_glob("", rel_to_cwd.as_posix())
+                if cwd_glob not in globs:
+                    globs.append(cwd_glob)
+    return globs
+
+
+def _find_descendant_path(root: str, relative: str) -> str:
+    """Join ``root`` and ``relative`` matching the path prefix ``find`` emits."""
+    root_prefix = root[:-1] if len(root) > 1 and root.endswith("/") else root
+    if root_prefix == "/":
+        return f"/{relative}"
+    return f"{root_prefix}/{relative}"
+
+
 def _find_literal_path_expressions(roots: list[str]) -> list[str]:
     """Escape each search root for find's ``-path`` test, which matches its PATTERN
     (glob) against the path find echoes — the operand verbatim. The operand reaches
@@ -716,8 +774,9 @@ class SearchMixin:
         return _macos_protected_search_exclusions(path, cwd=cwd, home=_fo._HOME, platform=sys.platform)
 
     def _protected_prune_paths(self, path: str) -> list[str]:
-        """Absolute-ish protected paths for find's ``-path ... -prune``."""
-        return [os.path.normpath(os.path.join(path, item)) for item in self._macos_search_exclusions(path)]
+        """Protected paths formatted to match ``find``'s ``-path ... -prune``."""
+        root = path or "."
+        return [_find_descendant_path(root, item) for item in self._macos_search_exclusions(root)]
 
     def _effective_macos_search_exclusions(self, roots: list[str]) -> list[tuple[str, str, str]]:
         """Unique ``(root, relative, absolute)`` exclusions across ``roots``, never
@@ -763,7 +822,8 @@ class SearchMixin:
 
     def _prune_expr(self, protected_paths: list[str]) -> str:
         """find ``\\( -path A -o -path B \\) -prune`` clause for the protected dirs."""
-        terms = " -o ".join(f"-path {self._escape_shell_arg(item)}" for item in protected_paths)
+        escaped_paths = _find_literal_path_expressions(protected_paths)
+        terms = " -o ".join(f"-path {self._escape_shell_arg(item)}" for item in escaped_paths)
         return f"\\( {terms} \\) -prune"
 
     def _root_under_hidden_dir(self, path: str) -> bool:
@@ -772,10 +832,15 @@ class SearchMixin:
         return any(part.startswith(".") and part not in (".", "..") for part in root.replace("\\", "/").split("/"))
 
     def _rg_exclusion_globs(self, path: str) -> list[str]:
-        """``--glob '!<dir>/**'`` pairs excluding protected dirs from an rg run."""
+        """``--glob '!/{entry}/'`` pairs pruning protected dirs before rg opendir."""
+        cwd = getattr(self.env, "cwd", None) or self.cwd
         out: list[str] = []
+        seen: set[str] = set()
         for item in self._macos_search_exclusions(path):
-            out.extend(["--glob", self._escape_shell_arg(f"!{item}/**")])
+            for glob in _rg_dir_exclusion_globs(path, item, cwd=cwd):
+                if glob not in seen:
+                    seen.add(glob)
+                    out.extend(["--glob", self._escape_shell_arg(glob)])
         return out
 
     def _path_exists_probe(self, path: str) -> ExecuteResult:
@@ -897,6 +962,7 @@ class SearchMixin:
         rg = self._quote_executable(rg_executable)
         has_meta = bool(re.search(r"[.\[\](){}?*+^$\\|]", pattern))
         glob_expr = f" --glob {self._escape_shell_arg(file_glob)}" if file_glob else ""
+        exclusion_globs = self._rg_exclusion_globs(path)
         for flags, template in self._ZERO_MATCH_PROBES:
             if flags == "-F" and not has_meta:
                 continue
@@ -906,7 +972,7 @@ class SearchMixin:
                 glob_expr_probe = f"{glob_expr} {self._search_prune_glob_args()}"
             else:
                 glob_expr_probe = glob_expr
-            probe_words = [rg, flags, "--count-matches", glob_expr_probe,
+            probe_words = [rg, flags, "--count-matches", glob_expr_probe, *exclusion_globs,
                            "-e", self._escape_shell_arg(pattern, translate_path=False), "--", self._escape_native_tool_arg(path)]
             probe = self._run_rg_bounded(probe_words, 50, timeout=30)
             total, per_file = 0, []
@@ -1041,8 +1107,10 @@ class SearchMixin:
         escaped_pattern = self._escape_shell_arg(pattern)
         q_roots = [escaped_path]
         hidden_prune = self._hidden_prune_expr(q_roots)
+        protected_paths = self._protected_prune_paths(path)
+        protected_prune = f" {self._prune_expr(protected_paths)} -o" if protected_paths else ""
         cmd = (
-            f"find -H {escaped_path} -mindepth 1 {hidden_prune} -o -type d "
+            f"find -H {escaped_path} -mindepth 1{protected_prune} {hidden_prune} -o -type d "
             f"! -name '.*' -name {escaped_pattern} -printf '%T@ %p\\n' "
             f"2>/dev/null | sort -rn"
         )
@@ -1052,7 +1120,7 @@ class SearchMixin:
         if not stdout.strip() and not limit_reason:
             # Try without -printf (BSD find compatibility -- macOS)
             cmd_simple = (
-                f"find -H {escaped_path} -mindepth 1 {hidden_prune} -o -type d "
+                f"find -H {escaped_path} -mindepth 1{protected_prune} {hidden_prune} -o -type d "
                 f"! -name '.*' -name {escaped_pattern} 2>/dev/null"
             )
             result = self._exec(cmd_simple, timeout=30)
@@ -1124,7 +1192,10 @@ class SearchMixin:
         find_roots = [f"./{root}" if root.startswith("-") else root for root in roots]
         q_roots = [self._escape_shell_arg(root) for root in find_roots]
         hidden_prune = f" {self._hidden_prune_expr(q_roots)} -o"
-        protected_paths = [absolute for _r, _rel, absolute in self._effective_macos_search_exclusions(roots)]
+        protected_paths = [
+            _find_descendant_path(f"./{root}" if root.startswith("-") else root, rel)
+            for root, rel, _abs in self._effective_macos_search_exclusions(roots)
+        ]
         protected_prune = f" {self._prune_expr(protected_paths)} -o" if protected_paths else ""
         fetch_limit = offset + limit + 1
         # ``-H`` follows a symlink handed in as an OPERAND, and only an operand: without
@@ -1201,12 +1272,14 @@ class SearchMixin:
             scoped_common = posixpath.commonpath(absolute_roots)
             command_roots = [posixpath.relpath(root, scoped_common) for root in absolute_roots]
             exclusion_terms = [
-                f"--glob {self._escape_shell_arg(f'!{posixpath.relpath(absolute, scoped_common)}/**')}"
+                f"--glob {self._escape_shell_arg(_rg_dir_exclusion_glob('', posixpath.relpath(absolute, scoped_common)))}"
                 for _r, _rel, absolute in effective_exclusions]
         else:
+            cwd = getattr(self.env, "cwd", None) or self.cwd
             exclusion_terms = [
-                f"--glob {self._escape_shell_arg(f'!{relative}/**')}"
-                for _r, relative, _abs in effective_exclusions]
+                f"--glob {self._escape_shell_arg(glob)}"
+                for root, relative, _abs in effective_exclusions
+                for glob in _rg_dir_exclusion_globs(root, relative, cwd=cwd)]
         exclusion_globs = " ".join(dict.fromkeys(exclusion_terms))
         exclusion_args = f" {exclusion_globs}" if exclusion_globs else ""
         rg_executable = rg_executable or self._resolve_command("rg")
@@ -1355,9 +1428,11 @@ class SearchMixin:
             cmd_parts.append("--multiline")
         if context > 0:
             cmd_parts.extend(["-C", str(context)])
-        cmd_parts.extend(self._rg_exclusion_globs(path))
         if file_glob:
             cmd_parts.extend(["--glob", self._escape_shell_arg(file_glob)])
+        # Protected-dir exclusions come AFTER file_glob so a broad positive glob
+        # such as '*' or '**/*' cannot re-include a macOS TCC-protected folder.
+        cmd_parts.extend(self._rg_exclusion_globs(path))
         if output_mode in _OUTPUT_MODE_FLAGS:
             cmd_parts.append(_OUTPUT_MODE_FLAGS[output_mode])
         # Quoting protects shell syntax, not rg's option parser (also on native argv).

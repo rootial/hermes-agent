@@ -1,6 +1,8 @@
 """macOS TCC-safe behavior for broad file searches."""
 
 import os
+import shlex
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -203,13 +205,37 @@ def test_real_ripgrep_does_not_descend_into_protected_folder(tmp_path, monkeypat
 def test_rg_dir_exclusion_glob_formats_directory_node_patterns():
     assert _rg_dir_exclusion_glob(".", "Library") == "!/Library/"
     assert _rg_dir_exclusion_glob("./", "Library") == "!/Library/"
+    assert _rg_dir_exclusion_glob(".///", "Library") == "!/Library/"
     assert _rg_dir_exclusion_glob("..", "Library") == "!/../Library/"
     assert _rg_dir_exclusion_glob("./alice/", "Library") == "!/alice/Library/"
     assert _rg_dir_exclusion_glob("", "alice/Downloads") == "!/alice/Downloads/"
     assert _rg_dir_exclusion_glob("/", "alice/Library") == "!//alice/Library/"
+    assert _rg_dir_exclusion_glob("///", "alice/Library") == "!//alice/Library/"
     assert _rg_dir_exclusion_glob("/tmp/alice", "Library") == "!//tmp/alice/Library/"
     assert _rg_dir_exclusion_glob("/tmp/alice/", "Library") == "!//tmp/alice/Library/"
+    assert _rg_dir_exclusion_glob("/tmp/alice//", "Library") == "!//tmp/alice/Library/"
+    assert _rg_dir_exclusion_glob("/tmp/alice///", "Library") == "!//tmp/alice/Library/"
     assert _rg_dir_exclusion_glob("/tmp/dir[1]/alice", "Library") == r"!//tmp/dir\[1\]/alice/Library/"
+
+
+def test_macos_apfs_data_volume_exclusions():
+    data_users = _macos_protected_search_exclusions(
+        "/System/Volumes/Data/Users", home="/Users/alice", platform="darwin"
+    )
+    assert "alice/Library" in data_users
+    assert "alice/Desktop" in data_users
+
+    data_root = _macos_protected_search_exclusions(
+        "/System/Volumes/Data", home="/Users/alice", platform="darwin"
+    )
+    assert "Users/alice/Library" in data_root
+    assert "Users/alice/Downloads" in data_root
+
+    fs_root = _macos_protected_search_exclusions(
+        "/", home="/Users/alice", platform="darwin"
+    )
+    assert "Users/alice/Library" in fs_root
+    assert "System/Volumes/Data/Users/alice/Library" in fs_root
 
 
 @pytest.mark.platforms("macos")
@@ -244,12 +270,72 @@ def test_rg_command_emits_directory_node_exclusions_across_all_search_paths(tmp_
         assert "-prune" in find_cmd
 
 
+def _run_and_assert_unredirected_clean(ops, run_fn):
+    """Run ``run_fn()`` while capturing real ``rg`` and ``find`` commands, then
+    re-execute each captured command with unredirected stderr and assert zero
+    stderr and clean exit codes (proving ``2>/dev/null`` is not masking errors)."""
+    captured_rg: list[list[str]] = []
+    captured_find: list[str] = []
+    orig_rg = ops._run_rg_bounded
+    orig_exec = ops._exec
+
+    def spy_rg(argv, *args, **kwargs):
+        captured_rg.append(list(argv))
+        return orig_rg(argv, *args, **kwargs)
+
+    def spy_exec(command, *args, **kwargs):
+        if isinstance(command, str) and command.lstrip().startswith("find "):
+            captured_find.append(command)
+        return orig_exec(command, *args, **kwargs)
+
+    ops._run_rg_bounded = spy_rg
+    ops._exec = spy_exec
+    try:
+        result = run_fn()
+    finally:
+        ops._run_rg_bounded = orig_rg
+        ops._exec = orig_exec
+
+    cwd = getattr(ops.env, "cwd", None) or ops.cwd
+    for argv in captured_rg:
+        proc = subprocess.run(
+            shlex.split(" ".join(argv)),
+            cwd=cwd,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc.stderr == "", f"unexpected rg stderr for {argv}: {proc.stderr!r}"
+        assert proc.returncode in (0, 1), (
+            f"unexpected rg exit {proc.returncode} for {argv}: {proc.stderr!r}"
+        )
+
+    bsd_finds = [cmd for cmd in captured_find if "-printf" not in cmd]
+    for cmd in bsd_finds:
+        unredirected = cmd.replace(" 2>/dev/null", "").replace("2>/dev/null", "")
+        proc = subprocess.run(
+            unredirected,
+            shell=True,
+            cwd=cwd,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc.stderr == "", f"unexpected find stderr for {unredirected}: {proc.stderr!r}"
+        assert proc.returncode == 0, (
+            f"unexpected find exit {proc.returncode} for {unredirected}: {proc.stderr!r}"
+        )
+
+    return result, captured_rg, bsd_finds
+
+
 @pytest.mark.platforms("macos")
 @pytest.mark.skipif(os.geteuid() == 0, reason="root bypasses chmod 000")
 def test_real_rg_never_opens_chmod_000_protected_dirs(tmp_path, monkeypatch):
-    """Real rg regression: searching $HOME or an ancestor must prune protected
-    directory nodes before opendir (zero permission diagnostics), while still
-    returning sibling files and nested project dirs sharing a protected name."""
+    """Real rg/find regression: searching $HOME or an ancestor must prune
+    protected directory nodes before opendir (zero unredirected stderr, clean
+    exit codes), while still returning sibling files and nested project dirs
+    sharing a protected name."""
     home = tmp_path / "home_root"
     other_cwd = tmp_path / "other_cwd"
     safe = home / "safe"
@@ -270,9 +356,36 @@ def test_real_rg_never_opens_chmod_000_protected_dirs(tmp_path, monkeypatch):
         os.chmod(pdir, 0o000)
 
     try:
-        # 1. Absolute $HOME from an unrelated cwd: files, content (+ broad file_glob), 0-match probe
         ops_other = ShellFileOperations(LocalEnvironment(cwd=str(other_cwd)))
-        files_res = ops_other.search("*.txt", path=str(home), target="files")
+
+        # Positive chmod 000 control: without protected exclusions/prune, both
+        # rg and BSD find DO hit Permission denied on stderr.
+        rg_bin = ops_other._resolve_command("rg") or "rg"
+        ctrl_rg = subprocess.run(
+            [rg_bin, "needle", "--", str(home)],
+            cwd=str(other_cwd),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert ctrl_rg.returncode == 2
+        assert "Permission denied" in ctrl_rg.stderr
+
+        ctrl_find = subprocess.run(
+            ["find", "-H", str(home), "-mindepth", "1", "-type", "d", "-name", "*.txt", "-print"],
+            cwd=str(other_cwd),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert "Permission denied" in ctrl_find.stderr
+
+        # 1. Absolute $HOME from an unrelated cwd: files (+ BSD find), content (+ broad file_glob), 0-match probe
+        files_res, rg_cmds, find_cmds = _run_and_assert_unredirected_clean(
+            ops_other, lambda: ops_other.search("*.txt", path=str(home), target="files")
+        )
+        assert any("--files" in " ".join(cmd) for cmd in rg_cmds)
+        assert find_cmds, "expected BSD find directory supplement to run"
         assert files_res.error is None
         assert files_res.skipped_paths == []
         assert "Permission denied" not in (files_res.warning or "")
@@ -280,7 +393,11 @@ def test_real_rg_never_opens_chmod_000_protected_dirs(tmp_path, monkeypatch):
         assert any("work/repo/Library/notes.txt" in f for f in files_res.files)
         assert all("secret.txt" not in f for f in files_res.files)
 
-        content_res = ops_other.search("needle", path=str(home), target="content", file_glob="*")
+        content_res, content_rg_cmds, _ = _run_and_assert_unredirected_clean(
+            ops_other,
+            lambda: ops_other.search("needle", path=str(home), target="content", file_glob="*"),
+        )
+        assert content_rg_cmds
         assert content_res.error is None
         assert content_res.skipped_paths == []
         assert "Permission denied" not in (content_res.warning or "")
@@ -289,19 +406,27 @@ def test_real_rg_never_opens_chmod_000_protected_dirs(tmp_path, monkeypatch):
         assert any("work/repo/Library/notes.txt" in p for p in matched)
         assert all("secret.txt" not in p for p in matched)
 
-        zero_res = ops_other.search("nonexistent_token_xyz", path=str(home), target="content")
+        zero_res, zero_rg_cmds, _ = _run_and_assert_unredirected_clean(
+            ops_other,
+            lambda: ops_other.search("nonexistent_token_xyz", path=str(home), target="content"),
+        )
+        assert any("--count-matches" in " ".join(cmd) for cmd in zero_rg_cmds)
         assert zero_res.error is None
         assert zero_res.skipped_paths == []
         assert "Permission denied" not in (zero_res.warning or "")
 
         # 2. Ancestor of $HOME (tmp_path) from unrelated cwd
-        ancestor_files = ops_other.search("*.txt", path=str(tmp_path), target="files")
+        ancestor_files, _, _ = _run_and_assert_unredirected_clean(
+            ops_other, lambda: ops_other.search("*.txt", path=str(tmp_path), target="files")
+        )
         assert ancestor_files.error is None
         assert ancestor_files.skipped_paths == []
         assert any("safe/visible.txt" in f for f in ancestor_files.files)
         assert any("work/repo/Library/notes.txt" in f for f in ancestor_files.files)
 
-        ancestor_content = ops_other.search("needle", path=str(tmp_path), target="content")
+        ancestor_content, _, _ = _run_and_assert_unredirected_clean(
+            ops_other, lambda: ops_other.search("needle", path=str(tmp_path), target="content")
+        )
         assert ancestor_content.error is None
         assert ancestor_content.skipped_paths == []
         assert any("work/repo/Library/notes.txt" in m.path for m in ancestor_content.matches)
@@ -309,25 +434,33 @@ def test_real_rg_never_opens_chmod_000_protected_dirs(tmp_path, monkeypatch):
         # 3. Relative "." AND absolute str(home) when cwd == $HOME (tests rg's strip_prefix(cwd))
         ops_home = ShellFileOperations(LocalEnvironment(cwd=str(home)))
         for target_path in (".", str(home)):
-            rel_files = ops_home.search("*.txt", path=target_path, target="files")
+            rel_files, _, _ = _run_and_assert_unredirected_clean(
+                ops_home, lambda tp=target_path: ops_home.search("*.txt", path=tp, target="files")
+            )
             assert rel_files.error is None
             assert rel_files.skipped_paths == []
             assert any("safe/visible.txt" in f for f in rel_files.files)
             assert any("work/repo/Library/notes.txt" in f for f in rel_files.files)
 
-            rel_content = ops_home.search("needle", path=target_path, target="content")
+            rel_content, _, _ = _run_and_assert_unredirected_clean(
+                ops_home, lambda tp=target_path: ops_home.search("needle", path=tp, target="content")
+            )
             assert rel_content.error is None
             assert rel_content.skipped_paths == []
             assert any("work/repo/Library/notes.txt" in m.path for m in rel_content.matches)
 
         # 4. cwd is an ancestor of $HOME while searching absolute str(home)
         ops_parent = ShellFileOperations(LocalEnvironment(cwd=str(tmp_path)))
-        parent_files = ops_parent.search("*.txt", path=str(home), target="files")
+        parent_files, _, _ = _run_and_assert_unredirected_clean(
+            ops_parent, lambda: ops_parent.search("*.txt", path=str(home), target="files")
+        )
         assert parent_files.error is None
         assert parent_files.skipped_paths == []
         assert any("work/repo/Library/notes.txt" in f for f in parent_files.files)
 
-        parent_content = ops_parent.search("needle", path=str(home), target="content")
+        parent_content, _, _ = _run_and_assert_unredirected_clean(
+            ops_parent, lambda: ops_parent.search("needle", path=str(home), target="content")
+        )
         assert parent_content.error is None
         assert parent_content.skipped_paths == []
         assert any("work/repo/Library/notes.txt" in m.path for m in parent_content.matches)
@@ -343,20 +476,150 @@ def test_real_rg_never_opens_chmod_000_protected_dirs(tmp_path, monkeypatch):
 
 
 @pytest.mark.platforms("macos")
+@pytest.mark.skipif(os.geteuid() == 0, reason="root bypasses chmod 000")
+def test_bsd_find_directory_supplement_never_returns_pruned_dirs(tmp_path, monkeypatch):
+    """BSD find without explicit -print implicitly prints pruned directories;
+    small-limit file searches must return ./safe.txt and never pruned dirs."""
+    home = tmp_path / "home_root"
+    other_cwd = tmp_path / "other_cwd"
+    other_cwd.mkdir(parents=True)
+    home.mkdir(parents=True)
+    (home / "safe.txt").write_text("ok\n")
+    (home / ".hidden").mkdir()
+    protected_dirs = [home / name for name in ("Desktop", "Library", "Downloads")]
+    for pdir in protected_dirs:
+        pdir.mkdir(parents=True)
+
+    monkeypatch.setattr(file_operations, "_HOME", str(home))
+    for pdir in protected_dirs:
+        os.chmod(pdir, 0o000)
+
+    try:
+        ops_home = ShellFileOperations(LocalEnvironment(cwd=str(home)))
+        ops_other = ShellFileOperations(LocalEnvironment(cwd=str(other_cwd)))
+
+        for ops, target_path in ((ops_home, "."), (ops_other, str(home))):
+            for limit in (1, 10):
+                res, _, find_cmds = _run_and_assert_unredirected_clean(
+                    ops,
+                    lambda o=ops, tp=target_path, lim=limit: o.search(
+                        "*.txt", path=tp, target="files", limit=lim
+                    ),
+                )
+                assert find_cmds, "expected BSD find directory supplement to run"
+                assert res.error is None
+                assert len(res.files) == 1
+                assert res.files[0].endswith("safe.txt")
+                for forbidden in ("Desktop", "Library", "Downloads", ".hidden"):
+                    assert all(Path(f).name != forbidden for f in res.files)
+    finally:
+        for pdir in protected_dirs:
+            os.chmod(pdir, 0o700)
+
+
+@pytest.mark.platforms("macos")
+@pytest.mark.skipif(os.geteuid() == 0, reason="root bypasses chmod 000")
+def test_real_rg_prunes_symlinks_case_variants_and_trailing_slashes(tmp_path, monkeypatch):
+    """Real rg/find must prune protected dirs through symlinked $HOME, symlinked
+    parent, case-variant APFS aliases, and trailing duplicate slashes (HOME//)."""
+    home = tmp_path / "Users" / "Alice"
+    other_cwd = tmp_path / "other_cwd"
+    safe = home / "safe"
+    nested_library = home / "work" / "repo" / "Library"
+    protected_dirs = [home / name for name in ("Library", "Desktop", "Downloads")]
+
+    other_cwd.mkdir(parents=True)
+    safe.mkdir(parents=True)
+    nested_library.mkdir(parents=True)
+    (safe / "visible.txt").write_text("needle safe\n")
+    (nested_library / "notes.txt").write_text("needle nested\n")
+    for pdir in protected_dirs:
+        pdir.mkdir(parents=True)
+        (pdir / "secret.txt").write_text("needle secret\n")
+
+    sym_home = tmp_path / "sym_home"
+    sym_home.symlink_to(home)
+    sym_parent = tmp_path / "sym_parent"
+    sym_parent.symlink_to(home.parent)
+
+    monkeypatch.setattr(file_operations, "_HOME", str(home))
+    for pdir in protected_dirs:
+        os.chmod(pdir, 0o000)
+
+    try:
+        ops = ShellFileOperations(LocalEnvironment(cwd=str(other_cwd)))
+
+        target_paths = [
+            str(sym_home),
+            str(sym_parent),
+            f"{home}//",
+            f"{home}///",
+        ]
+        lower_home = tmp_path / "users" / "alice"
+        if lower_home.exists():
+            target_paths.extend([str(lower_home), str(tmp_path / "users")])
+
+        for target_path in target_paths:
+            files_res, _, _ = _run_and_assert_unredirected_clean(
+                ops, lambda tp=target_path: ops.search("*.txt", path=tp, target="files")
+            )
+            assert files_res.error is None, target_path
+            assert files_res.skipped_paths == [], target_path
+            assert any("safe/visible.txt" in f for f in files_res.files), target_path
+            assert any("work/repo/Library/notes.txt" in f for f in files_res.files), target_path
+            assert all("secret.txt" not in f for f in files_res.files), target_path
+
+            content_res, _, _ = _run_and_assert_unredirected_clean(
+                ops,
+                lambda tp=target_path: ops.search(
+                    "needle", path=tp, target="content", file_glob="*"
+                ),
+            )
+            assert content_res.error is None, target_path
+            assert content_res.skipped_paths == [], target_path
+            matched = [m.path for m in content_res.matches]
+            assert any("safe/visible.txt" in p for p in matched), target_path
+            assert any("work/repo/Library/notes.txt" in p for p in matched), target_path
+            assert all("secret.txt" not in p for p in matched), target_path
+
+            zero_res, zero_rg_cmds, _ = _run_and_assert_unredirected_clean(
+                ops,
+                lambda tp=target_path: ops.search(
+                    "nonexistent_token_xyz", path=tp, target="content"
+                ),
+            )
+            assert any("--count-matches" in " ".join(cmd) for cmd in zero_rg_cmds), target_path
+            assert zero_res.error is None, target_path
+            assert zero_res.skipped_paths == [], target_path
+    finally:
+        for pdir in protected_dirs:
+            os.chmod(pdir, 0o700)
+
+
+@pytest.mark.platforms("macos")
 def test_explicit_search_inside_protected_dir_still_works(tmp_path, monkeypatch):
     home = tmp_path / "home_root"
     project = home / "Desktop" / "my-project"
     project.mkdir(parents=True)
     (project / "app.py").write_text("target_symbol = 1\n")
+    sym_desktop = tmp_path / "sym_desktop"
+    sym_desktop.symlink_to(home / "Desktop")
     monkeypatch.setattr(file_operations, "_HOME", str(home))
     ops = ShellFileOperations(LocalEnvironment(cwd=str(tmp_path)))
 
-    files_res = ops.search("*.py", path=str(project), target="files")
-    assert files_res.error is None
-    assert files_res.warning is None
-    assert any("app.py" in f for f in files_res.files)
+    for target_path in (str(project), str(home / "Desktop"), str(sym_desktop)):
+        assert (
+            _macos_protected_search_exclusions(
+                target_path, cwd=str(tmp_path), home=str(home), platform="darwin"
+            )
+            == []
+        )
+        files_res = ops.search("*.py", path=target_path, target="files")
+        assert files_res.error is None
+        assert files_res.warning is None
+        assert any("app.py" in f for f in files_res.files)
 
-    content_res = ops.search("target_symbol", path=str(project), target="content")
-    assert content_res.error is None
-    assert content_res.warning is None
-    assert any("app.py" in m.path for m in content_res.matches)
+        content_res = ops.search("target_symbol", path=target_path, target="content")
+        assert content_res.error is None
+        assert content_res.warning is None
+        assert any("app.py" in m.path for m in content_res.matches)

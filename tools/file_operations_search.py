@@ -22,6 +22,43 @@ from tools.file_operations_common import ExecuteResult, SearchMatch, SearchResul
 _MACOS_TCC_PROTECTED_HOME_DIRS = (
     "Desktop", "Documents", "Downloads", "Library", "Movies", "Music", "Pictures",
 )
+_MACOS_APFS_DATA_PREFIX = Path("/System/Volumes/Data")
+
+
+def _safe_stat_identity(path: Path) -> Optional[tuple[int, int]]:
+    """Return ``(st_dev, st_ino)`` for an existing path without calling ``opendir``."""
+    try:
+        st = os.stat(path)
+    except OSError:
+        return None
+    return (st.st_dev, st.st_ino)
+
+
+def _macos_home_candidates(home_path: Path, home_id: Optional[tuple[int, int]]) -> list[Path]:
+    """Candidate home roots whose ancestry should be pruned on macOS.
+
+    Uses the canonical ``realpath`` when local and includes the APFS Data-volume
+    alias (``/System/Volumes/Data/...``) when it resolves to the same directory
+    (or lexically for synthetic ``/Users/...`` paths).
+    """
+    candidates: list[Path] = []
+    if home_id is not None:
+        real_home = Path(os.path.realpath(str(home_path)))
+        candidates.append(real_home)
+        if real_home.is_absolute() and not real_home.is_relative_to(_MACOS_APFS_DATA_PREFIX):
+            data_home = _MACOS_APFS_DATA_PREFIX / real_home.relative_to("/")
+            if _safe_stat_identity(data_home) == home_id:
+                candidates.append(data_home)
+    else:
+        candidates.append(home_path)
+        if (
+            home_path.is_absolute()
+            and not home_path.is_relative_to(_MACOS_APFS_DATA_PREFIX)
+            and len(home_path.parts) > 1
+            and home_path.parts[1] == "Users"
+        ):
+            candidates.append(_MACOS_APFS_DATA_PREFIX / home_path.relative_to("/"))
+    return list(dict.fromkeys(candidates))
 
 
 def _macos_protected_search_exclusions(
@@ -29,9 +66,10 @@ def _macos_protected_search_exclusions(
 ) -> list[str]:
     """Protected home dirs (relative to ``path``) below a broad macOS search root.
 
-    Only an ANCESTOR search (``$HOME``, ``/Users``) gets exclusions, so recursive
-    tools never trigger unattended TCC prompts; a search rooted inside a
-    protected dir stays allowed.
+    Only an ANCESTOR search (``$HOME``, ``/Users``, ``/``, or a symlink,
+    case-variant, or APFS Data-volume alias thereof) gets exclusions, so recursive
+    tools never trigger unattended TCC prompts; a search rooted inside or directly
+    targeting a protected dir stays allowed.
     """
     if (platform or sys.platform) != "darwin":
         return []
@@ -40,14 +78,40 @@ def _macos_protected_search_exclusions(
         root = Path(cwd or os.getcwd()) / root
     root = Path(os.path.normpath(str(root)))
     home_path = Path(os.path.normpath(str(Path(home or Path.home()).expanduser())))
+
+    root_id = _safe_stat_identity(root)
+    home_id = _safe_stat_identity(home_path)
+    home_candidates = _macos_home_candidates(home_path, home_id)
+
+    home_relatives: list[Path] = []
+    if root_id is not None and home_id is not None:
+        # Classify local ancestry by filesystem identity without calling opendir
+        # on protected dirs (stat walks only home and its non-protected parents).
+        for candidate in home_candidates:
+            anc = candidate
+            while True:
+                if _safe_stat_identity(anc) == root_id:
+                    home_relatives.append(candidate.relative_to(anc))
+                    break
+                parent = anc.parent
+                if parent == anc:
+                    break
+                anc = parent
+    else:
+        for candidate in home_candidates:
+            try:
+                home_relatives.append(candidate.relative_to(root))
+            except ValueError:
+                continue
+
     exclusions: list[str] = []
-    for dirname in _MACOS_TCC_PROTECTED_HOME_DIRS:
-        try:
-            relative = (home_path / dirname).relative_to(root)
-        except ValueError:
-            continue
-        if relative.parts:
-            exclusions.append(relative.as_posix())
+    seen: set[str] = set()
+    for rel_home in dict.fromkeys(home_relatives):
+        for dirname in _MACOS_TCC_PROTECTED_HOME_DIRS:
+            rel = (rel_home / dirname).as_posix()
+            if rel not in seen:
+                seen.add(rel)
+                exclusions.append(rel)
     return exclusions
 
 
@@ -502,6 +566,20 @@ def _posix_roots(roots: list[str]) -> bool:
         not re.match(r"^[A-Za-z]:[\\/]", root) and "\\" not in root for root in roots)
 
 
+def _normalize_rg_search_root(root: str) -> str:
+    """Normalize trailing slashes on a ripgrep search root operand so the
+    operand passed to ``rg`` and the prefix in ``_rg_dir_exclusion_glob``
+    always share the exact same spelling (``HOME//`` -> ``HOME``, ``///`` ->
+    ``/``, ``./`` -> ``.``).
+    """
+    if not root:
+        return root
+    if re.match(r"^[A-Za-z]:[\\/]+$", root):
+        return root[:3]
+    stripped = root.rstrip("/")
+    return stripped or "/"
+
+
 def _rg_dir_exclusion_glob(root: str, relative: str) -> str:
     """Directory-node exclusion glob for ripgrep that prunes before ``opendir``.
 
@@ -514,15 +592,15 @@ def _rg_dir_exclusion_glob(root: str, relative: str) -> str:
     match to directories so nested project folders with the same name stay
     searchable.
     """
-    prefix = root
+    prefix = _normalize_rg_search_root(root)
     while prefix.startswith("./"):
         prefix = prefix[2:]
     if prefix in {"", "."}:
         entry = relative
+    elif prefix == "/":
+        entry = f"/{relative}"
     else:
-        if len(prefix) > 1 and prefix.endswith("/"):
-            prefix = prefix[:-1]
-        entry = f"{prefix}{relative}" if prefix.endswith("/") else f"{prefix}/{relative}"
+        entry = f"{prefix}/{relative}"
     escaped = re.sub(r"([\\*?\[\]{}])", r"\\\1", entry)
     return f"!/{escaped}/"
 
@@ -537,9 +615,26 @@ def _rg_dir_exclusion_globs(root: str, relative: str, *, cwd: Optional[str] = No
     covers both cases while staying strictly anchored to the protected directory
     node (never matching nested project folders with the same name).
     """
-    globs = [_rg_dir_exclusion_glob(root, relative)]
-    if cwd and posixpath.isabs(root):
-        entry_path = Path(os.path.normpath(_find_descendant_path(root, relative)))
+    normalized_root = _normalize_rg_search_root(root)
+    globs = [_rg_dir_exclusion_glob(normalized_root, relative)]
+    if cwd and posixpath.isabs(normalized_root):
+        cwd_path = Path(os.path.normpath(cwd))
+        cwd_id = _safe_stat_identity(cwd_path)
+        root_path = Path(os.path.normpath(normalized_root))
+        if cwd_id is not None and _safe_stat_identity(root_path) is not None:
+            anc = root_path
+            while True:
+                if _safe_stat_identity(anc) == cwd_id:
+                    rel_to_cwd = (root_path.relative_to(anc) / relative).as_posix()
+                    cwd_glob = _rg_dir_exclusion_glob("", rel_to_cwd)
+                    if cwd_glob not in globs:
+                        globs.append(cwd_glob)
+                    break
+                parent = anc.parent
+                if parent == anc:
+                    break
+                anc = parent
+        entry_path = Path(os.path.normpath(_find_descendant_path(normalized_root, relative)))
         for base in dict.fromkeys((os.path.normpath(cwd), os.path.realpath(cwd))):
             try:
                 rel_to_cwd = entry_path.relative_to(Path(base))
@@ -960,9 +1055,10 @@ class SearchMixin:
         if not rg_executable:
             return None
         rg = self._quote_executable(rg_executable)
+        rg_path = _normalize_rg_search_root(path)
         has_meta = bool(re.search(r"[.\[\](){}?*+^$\\|]", pattern))
         glob_expr = f" --glob {self._escape_shell_arg(file_glob)}" if file_glob else ""
-        exclusion_globs = self._rg_exclusion_globs(path)
+        exclusion_globs = self._rg_exclusion_globs(rg_path)
         for flags, template in self._ZERO_MATCH_PROBES:
             if flags == "-F" and not has_meta:
                 continue
@@ -973,7 +1069,7 @@ class SearchMixin:
             else:
                 glob_expr_probe = glob_expr
             probe_words = [rg, flags, "--count-matches", glob_expr_probe, *exclusion_globs,
-                           "-e", self._escape_shell_arg(pattern, translate_path=False), "--", self._escape_native_tool_arg(path)]
+                           "-e", self._escape_shell_arg(pattern, translate_path=False), "--", self._escape_native_tool_arg(rg_path)]
             probe = self._run_rg_bounded(probe_words, 50, timeout=30)
             total, per_file = 0, []
             for line in (probe.stdout or "").strip().splitlines():
@@ -1110,18 +1206,20 @@ class SearchMixin:
         protected_paths = self._protected_prune_paths(path)
         protected_prune = f" {self._prune_expr(protected_paths)} -o" if protected_paths else ""
         cmd = (
-            f"find -H {escaped_path} -mindepth 1{protected_prune} {hidden_prune} -o -type d "
-            f"! -name '.*' -name {escaped_pattern} -printf '%T@ %p\\n' "
+            f"find -H {escaped_path} -mindepth 1{protected_prune} {hidden_prune} -o "
+            f"\\( -type d ! -name '.*' -name {escaped_pattern} \\) -printf '%T@ %p\\n' "
             f"2>/dev/null | sort -rn"
         )
         result = self._exec(cmd, timeout=30)
         stdout, limit_reason = _search_stdout_and_limit(result)
 
         if not stdout.strip() and not limit_reason:
-            # Try without -printf (BSD find compatibility -- macOS)
+            # Try without -printf (BSD find compatibility -- macOS). Explicit
+            # -print on the match branch prevents BSD find from implicitly
+            # printing directories that matched a -prune branch.
             cmd_simple = (
-                f"find -H {escaped_path} -mindepth 1{protected_prune} {hidden_prune} -o -type d "
-                f"! -name '.*' -name {escaped_pattern} 2>/dev/null"
+                f"find -H {escaped_path} -mindepth 1{protected_prune} {hidden_prune} -o "
+                f"\\( -type d ! -name '.*' -name {escaped_pattern} \\) -print 2>/dev/null"
             )
             result = self._exec(cmd_simple, timeout=30)
             stdout, limit_reason = _search_stdout_and_limit(result)
@@ -1276,10 +1374,11 @@ class SearchMixin:
                 for _r, _rel, absolute in effective_exclusions]
         else:
             cwd = getattr(self.env, "cwd", None) or self.cwd
+            command_roots = [_normalize_rg_search_root(root) for root in roots]
             exclusion_terms = [
                 f"--glob {self._escape_shell_arg(glob)}"
                 for root, relative, _abs in effective_exclusions
-                for glob in _rg_dir_exclusion_globs(root, relative, cwd=cwd)]
+                for glob in _rg_dir_exclusion_globs(_normalize_rg_search_root(root), relative, cwd=cwd)]
         exclusion_globs = " ".join(dict.fromkeys(exclusion_terms))
         exclusion_args = f" {exclusion_globs}" if exclusion_globs else ""
         rg_executable = rg_executable or self._resolve_command("rg")
@@ -1428,17 +1527,18 @@ class SearchMixin:
             cmd_parts.append("--multiline")
         if context > 0:
             cmd_parts.extend(["-C", str(context)])
+        rg_path = _normalize_rg_search_root(path)
         if file_glob:
             cmd_parts.extend(["--glob", self._escape_shell_arg(file_glob)])
         # Protected-dir exclusions come AFTER file_glob so a broad positive glob
         # such as '*' or '**/*' cannot re-include a macOS TCC-protected folder.
-        cmd_parts.extend(self._rg_exclusion_globs(path))
+        cmd_parts.extend(self._rg_exclusion_globs(rg_path))
         if output_mode in _OUTPUT_MODE_FLAGS:
             cmd_parts.append(_OUTPUT_MODE_FLAGS[output_mode])
         # Quoting protects shell syntax, not rg's option parser (also on native argv).
         cmd_parts.extend(["-e", self._escape_shell_arg(pattern, translate_path=False), "--"])
         # rg is a native Windows binary (winget/cargo/choco): needs C:/... not MSYS /c/...
-        cmd_parts.append(self._escape_native_tool_arg(path))
+        cmd_parts.append(self._escape_native_tool_arg(rg_path))
         ml_note = (
             "Pattern contains \\n — multiline mode (-U) was enabled automatically "
             "so the regex can match across line boundaries."

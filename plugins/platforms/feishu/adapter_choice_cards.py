@@ -28,6 +28,7 @@ class FeishuChoiceCardsMixin:
 
     # Card-action value key -> handler; the first key a click's value carries routes it.
     _CARD_ACTION_ROUTES = (
+        ("desk_confirm", "_handle_desk_confirm_card_action"),
         ("hermes_action", "_handle_approval_card_action"),
         ("hermes_update_prompt_action", "_handle_update_prompt_card_action"),
         ("hermes_clarify_action", "_handle_clarify_card_action"),
@@ -40,6 +41,7 @@ class FeishuChoiceCardsMixin:
         # picker_id -> {session_key, message_id, chat_id, body, choices, on_choice_selected, metadata}
         self._choice_picker_state: dict[int, dict[str, Any]] = {}
         self._choice_picker_counter = prompt_id_counter()
+        self._init_desk_confirm_state()
 
     # --- clarify ---
     async def send_clarify(

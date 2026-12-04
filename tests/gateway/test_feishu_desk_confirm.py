@@ -1,0 +1,528 @@
+"""Unit and real-UDS integration tests for Feishu hermes-desk confirmation card callbacks."""
+
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import hmac
+import http.server
+import importlib.util
+import json
+import logging
+import os
+import socketserver
+import sys
+import tempfile
+import threading
+import time
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock, patch
+
+import pytest
+
+if importlib.util.find_spec("lark_oapi") is None and "lark_oapi" not in sys.modules:
+    _mod = MagicMock()
+    for _name in ("lark_oapi", "lark_oapi.api.im.v1", "lark_oapi.event", "lark_oapi.event.callback_type"):
+        sys.modules.setdefault(_name, _mod)
+
+from gateway.config import PlatformConfig
+import plugins.platforms.feishu.adapter as feishu_module
+from plugins.platforms.feishu.adapter import FeishuAdapter
+from plugins.platforms.feishu.adapter_desk_confirm import (
+    _DESK_CONFIRM_TIMEOUT_SECONDS,
+    _DESK_INFLIGHT_TOAST,
+    _DESK_SETTLED_TOKENS_MAX,
+    _DESK_TIMEOUT_NEUTRAL_TOAST,
+    _DESK_UNAUTHORIZED_TOAST,
+)
+
+CHAT_ID = "oc_desk_chat_1"
+OWNER_OPEN_ID = "ou_owner_ok"
+MSG_ID = "om_card_msg_1"
+TEST_SECRET = b"desk-ipc-test-secret-key-0123456789abcdef"
+
+
+class _FakeCard:
+    def __init__(self) -> None:
+        self.type = None
+        self.data = None
+
+
+class _FakeToast:
+    def __init__(self) -> None:
+        self.type = None
+        self.content = None
+
+
+class _FakeP2Response:
+    def __init__(self) -> None:
+        self.card = None
+        self.toast = None
+
+
+class _ThreadedUnixHTTPServer(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
+    daemon_threads = True
+    allow_reuse_address = True
+
+
+class _MockDeskUdsServer:
+    """Real AF_UNIX HTTP server verifying hermes-desk's exact HMAC & payload protocol."""
+
+    def __init__(self, sock_path: Path, secret: bytes) -> None:
+        self.sock_path = sock_path
+        self.secret = secret
+        self.requests: list[dict] = []
+        self._lock = threading.Lock()
+        self.handler_fn = self._default_handler
+        self._server = self._build_server()
+        self._thread = threading.Thread(
+            target=self._server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True,
+        )
+        self._thread.start()
+
+    @staticmethod
+    def _default_handler(path: str, payload: dict, headers: dict[str, str]) -> tuple[int, dict]:
+        return 202, {
+            "ok": True,
+            "code": "CLAIMED_EXECUTING",
+            "confirm_id": path.split("/")[3],
+            "status": "CLAIMED",
+            "card": {"header": {"title": {"tag": "plain_text", "content": "执行中"}}, "elements": []},
+        }
+
+    def _build_server(self) -> _ThreadedUnixHTTPServer:
+        outer = self
+
+        class _Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, format: str, *args) -> None:
+                return
+
+            def do_POST(self) -> None:
+                length = int(self.headers.get("Content-Length") or "0")
+                raw_body = self.rfile.read(length)
+                hdrs = {k.lower(): v for k, v in self.headers.items()}
+                ts = hdrs.get("x-desk-confirm-timestamp", "")
+                sig = hdrs.get("x-desk-confirm-signature", "")
+                body_sha = hashlib.sha256(raw_body).hexdigest()
+                canonical = f"POST\n{self.path}\n{ts}\n{body_sha}".encode()
+                expected_sig = hmac.new(outer.secret, canonical, hashlib.sha256).hexdigest()
+                sig_valid = bool(ts and sig and hmac.compare_digest(expected_sig, sig.lower()))
+                ts_fresh = False
+                try:
+                    ts_fresh = abs(time.time() - float(ts)) <= 30.0
+                except ValueError:
+                    ts_fresh = False
+                parsed = json.loads(raw_body.decode())
+                with outer._lock:
+                    outer.requests.append({
+                        "method": "POST",
+                        "path": self.path,
+                        "raw_body": raw_body,
+                        "payload": parsed,
+                        "headers": hdrs,
+                        "sig_valid": sig_valid,
+                        "ts_fresh": ts_fresh,
+                    })
+                status, resp_body = outer.handler_fn(self.path, parsed, hdrs)
+                encoded = json.dumps(resp_body, ensure_ascii=False).encode()
+                try:
+                    self.send_response(status)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(encoded)))
+                    self.end_headers()
+                    self.wfile.write(encoded)
+                except BrokenPipeError:
+                    return
+
+        return _ThreadedUnixHTTPServer(str(self.sock_path), _Handler)
+
+    def close(self) -> None:
+        self._server.shutdown()
+        self._server.server_close()
+        self._thread.join(timeout=2.0)
+
+
+@pytest.fixture
+def desk_ipc():
+    """Create a short temp dir (safe for macOS 104-byte AF_UNIX path limit) with key + live UDS server."""
+    with tempfile.TemporaryDirectory(prefix="dk_") as raw_dir:
+        base = Path(raw_dir)
+        key_file = base / "confirm_ipc.key"
+        key_file.write_bytes(TEST_SECRET + b"\n")
+        os.chmod(key_file, 0o600)
+        sock_path = base / "confirm.sock"
+        server = _MockDeskUdsServer(sock_path, TEST_SECRET)
+        try:
+            yield SimpleNamespace(dir=base, sock=sock_path, key=key_file, server=server)
+        finally:
+            server.close()
+
+
+def _make_adapter(monkeypatch, *, extra: dict | None = None, loop_ready: bool = True) -> FeishuAdapter:
+    monkeypatch.setattr(feishu_module, "P2CardActionTriggerResponse", _FakeP2Response)
+    monkeypatch.setattr(feishu_module, "CallBackCard", _FakeCard)
+    monkeypatch.setattr(feishu_module, "CallBackToast", _FakeToast)
+    adapter = FeishuAdapter(PlatformConfig(enabled=True, extra=extra or {}))
+    adapter._client = MagicMock()
+    adapter._allowed_group_users = {OWNER_OPEN_ID}
+    if loop_ready:
+        adapter._loop = MagicMock()
+        adapter._loop.is_closed = MagicMock(return_value=False)
+    else:
+        adapter._loop = None
+    return adapter
+
+
+def _make_click(
+    action_value: dict,
+    *,
+    open_id: str = OWNER_OPEN_ID,
+    chat_id: str = CHAT_ID,
+    message_id: str = MSG_ID,
+    token: str = "tok_1",
+) -> SimpleNamespace:
+    return SimpleNamespace(
+        event=SimpleNamespace(
+            token=token,
+            context=SimpleNamespace(open_chat_id=chat_id, open_message_id=message_id),
+            operator=SimpleNamespace(open_id=open_id, user_id="", union_id=""),
+            action=SimpleNamespace(tag="button", value=action_value),
+        )
+    )
+
+
+def _valid_value(confirm_id: str = "cfm_abc_123", action: str = "approve", plan_version: int = 2) -> dict:
+    return {
+        "desk_confirm": "v1",
+        "confirm_id": confirm_id,
+        "action": action,
+        "plan_version": plan_version,
+    }
+
+
+def test_real_uds_roundtrip_202_hmac_and_zero_llm_leakage(monkeypatch, desk_ipc, caplog):
+    adapter = _make_adapter(
+        monkeypatch,
+        extra={"desk_confirm_ipc_sock": str(desk_ipc.sock), "desk_confirm_ipc_key_file": str(desk_ipc.key)},
+    )
+    adapter._handle_card_action_event = AsyncMock()
+    adapter._handle_message_with_guards = AsyncMock()
+    # Simulate owl-trader currently busy on this chat.
+    adapter._active_sessions[f"feishu:{CHAT_ID}"] = True
+
+    with caplog.at_level(logging.DEBUG), patch("asyncio.run_coroutine_threadsafe") as mock_submit:
+        resp = adapter._on_card_action_trigger(_make_click(_valid_value(), token="tok_202"))
+
+    assert isinstance(resp, _FakeP2Response)
+    assert resp.card is not None and resp.card.type == "raw"
+    assert resp.card.data["header"]["title"]["content"] == "执行中"
+    assert resp.toast is None
+    mock_submit.assert_not_called()
+    adapter._handle_card_action_event.assert_not_called()
+    adapter._handle_message_with_guards.assert_not_called()
+
+    assert len(desk_ipc.server.requests) == 1
+    req = desk_ipc.server.requests[0]
+    assert req["path"] == "/internal/confirm/cfm_abc_123/feishu-callback"
+    assert req["sig_valid"] is True and req["ts_fresh"] is True
+    assert req["payload"] == {
+        "action": "approve",
+        "plan_version": 2,
+        "operator_open_id": OWNER_OPEN_ID,
+        "chat_id": CHAT_ID,
+        "feishu_message_id": MSG_ID,
+    }
+    # Secret and signature must never appear in logs.
+    log_blob = "\n".join(caplog.messages)
+    assert TEST_SECRET.decode() not in log_blob
+    assert req["headers"]["x-desk-confirm-signature"] not in log_blob
+
+
+def test_200_with_card_and_optional_toast_and_env_resolution(monkeypatch, desk_ipc):
+    monkeypatch.setenv("HERMES_DESK_MANUAL_CONFIRM_IPC_DIR", str(desk_ipc.dir))
+    monkeypatch.setenv("HERMES_DESK_MANUAL_CONFIRM_IPC_KEY_FILE", str(desk_ipc.key))
+    desk_ipc.server.handler_fn = lambda path, payload, hdrs: (
+        200,
+        {
+            "ok": True,
+            "code": "REJECTED",
+            "card": {"header": {"title": {"tag": "plain_text", "content": "已放弃"}}, "elements": []},
+            "toast": {"type": "success", "content": "已放弃本次开仓"},
+        },
+    )
+    adapter = _make_adapter(monkeypatch)
+    resp = adapter._on_card_action_trigger(_make_click(_valid_value(action="reject"), token="tok_200"))
+    assert resp.card is not None and resp.card.type == "raw"
+    assert resp.card.data["header"]["title"]["content"] == "已放弃"
+    assert resp.toast is not None and resp.toast.type == "success" and resp.toast.content == "已放弃本次开仓"
+    assert "tok_200" in adapter._settled_desk_tokens
+
+
+@pytest.mark.parametrize(
+    ("status", "body", "expect_card", "expect_substr"),
+    [
+        (403, {"ok": False, "error": "OWNER_OPEN_ID_MISMATCH"}, False, "无权限"),
+        (403, {"ok": False, "error": "ENTRY_MODE_WITHDRAWN"}, False, "关闭手动确认"),
+        (404, {"ok": False, "error": "CONFIRMATION_NOT_FOUND"}, False, "未找到"),
+        (409, {"ok": False, "error": "PLAN_VERSION_MISMATCH"}, False, "版本已过期"),
+        (409, {"ok": False, "error": "CONFIRMATION_NOT_PENDING:CLAIMED"}, False, "已处理"),
+        (
+            410,
+            {
+                "ok": False,
+                "code": "CONFIRMATION_EXPIRED",
+                "card": {"header": {"title": {"tag": "plain_text", "content": "EXPIRED"}}, "elements": []},
+            },
+            True,
+            "已过期",
+        ),
+    ],
+)
+def test_4xx_deterministic_errors_settle_token_and_render_card_or_toast(
+    monkeypatch, desk_ipc, status, body, expect_card, expect_substr,
+):
+    desk_ipc.server.handler_fn = lambda path, payload, hdrs: (status, body)
+    adapter = _make_adapter(
+        monkeypatch,
+        extra={"desk_confirm_ipc_sock": str(desk_ipc.sock), "desk_confirm_ipc_key_file": str(desk_ipc.key)},
+    )
+    tok = f"tok_{status}_{expect_card}"
+    resp = adapter._on_card_action_trigger(_make_click(_valid_value(), token=tok))
+    assert isinstance(resp, _FakeP2Response)
+    assert (resp.card is not None) is expect_card
+    assert resp.toast is not None and expect_substr in resp.toast.content
+    assert tok in adapter._settled_desk_tokens
+
+    # Replay with same token returns cached response without hitting UDS again.
+    replay = adapter._on_card_action_trigger(_make_click(_valid_value(), token=tok))
+    assert replay is resp
+    assert len(desk_ipc.server.requests) == 1
+
+
+def test_timeout_returns_neutral_toast_and_remains_retryable(monkeypatch, desk_ipc):
+    assert _DESK_CONFIRM_TIMEOUT_SECONDS == 1.5
+    release = threading.Event()
+    calls = 0
+
+    def _slow_once(path, payload, hdrs):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            release.wait(timeout=5.0)
+        return 200, {
+            "ok": True,
+            "code": "ALREADY_SETTLED",
+            "card": {"header": {"title": {"tag": "plain_text", "content": "已处理"}}, "elements": []},
+        }
+
+    desk_ipc.server.handler_fn = _slow_once
+    adapter = _make_adapter(
+        monkeypatch,
+        extra={"desk_confirm_ipc_sock": str(desk_ipc.sock), "desk_confirm_ipc_key_file": str(desk_ipc.key)},
+    )
+    adapter._desk_confirm_timeout = 0.25
+
+    try:
+        t0 = time.monotonic()
+        resp1 = adapter._on_card_action_trigger(_make_click(_valid_value(), token="tok_timeout"))
+        elapsed = time.monotonic() - t0
+    finally:
+        release.set()
+
+    assert elapsed < 1.5
+    assert resp1.card is None
+    assert resp1.toast is not None
+    assert resp1.toast.content == _DESK_TIMEOUT_NEUTRAL_TOAST
+    assert "本次点击未生效" not in resp1.toast.content
+    assert "tok_timeout" not in adapter._inflight_desk_tokens
+    assert "tok_timeout" not in adapter._settled_desk_tokens
+
+    # Same token retries cleanly once server is responsive.
+    resp2 = adapter._on_card_action_trigger(_make_click(_valid_value(), token="tok_timeout"))
+    assert resp2.card is not None and resp2.card.data["header"]["title"]["content"] == "已处理"
+    assert "tok_timeout" in adapter._settled_desk_tokens
+
+
+def test_5xx_and_uds_connect_error_do_not_settle_token(monkeypatch, desk_ipc):
+    # 503 retryable
+    desk_ipc.server.handler_fn = lambda path, payload, hdrs: (503, {"ok": False, "error": "SQLITE_BUSY_RETRYABLE"})
+    adapter = _make_adapter(
+        monkeypatch,
+        extra={"desk_confirm_ipc_sock": str(desk_ipc.sock), "desk_confirm_ipc_key_file": str(desk_ipc.key)},
+    )
+    resp_503 = adapter._on_card_action_trigger(_make_click(_valid_value(), token="tok_503"))
+    assert resp_503.toast.content == _DESK_TIMEOUT_NEUTRAL_TOAST
+    assert "tok_503" not in adapter._settled_desk_tokens
+    assert "tok_503" not in adapter._inflight_desk_tokens
+
+    # Missing UDS socket -> ConnectError -> retryable neutral toast
+    missing_sock = desk_ipc.dir / "not_started.sock"
+    adapter_missing = _make_adapter(
+        monkeypatch,
+        extra={"desk_confirm_ipc_sock": str(missing_sock), "desk_confirm_ipc_key_file": str(desk_ipc.key)},
+    )
+    resp_conn = adapter_missing._on_card_action_trigger(_make_click(_valid_value(), token="tok_conn"))
+    assert resp_conn.toast.content == _DESK_TIMEOUT_NEUTRAL_TOAST
+    assert "tok_conn" not in adapter_missing._settled_desk_tokens
+    assert "tok_conn" not in adapter_missing._inflight_desk_tokens
+
+
+def test_concurrent_duplicate_token_inflight_guard_and_bounded_cache(monkeypatch, desk_ipc):
+    entered = threading.Event()
+    release = threading.Event()
+
+    def _gated(path, payload, hdrs):
+        entered.set()
+        release.wait(timeout=5.0)
+        return 202, {"ok": True, "code": "CLAIMED_EXECUTING", "card": {"elements": [{"tag": "div"}]}}
+
+    desk_ipc.server.handler_fn = _gated
+    adapter = _make_adapter(
+        monkeypatch,
+        extra={"desk_confirm_ipc_sock": str(desk_ipc.sock), "desk_confirm_ipc_key_file": str(desk_ipc.key)},
+    )
+    result_box: list = []
+
+    def _worker():
+        result_box.append(adapter._on_card_action_trigger(_make_click(_valid_value(), token="tok_race")))
+
+    t1 = threading.Thread(target=_worker)
+    t1.start()
+    try:
+        assert entered.wait(timeout=3.0)
+        # Second click with the SAME token while first is in-flight must NOT fire IPC.
+        resp_inflight = adapter._on_card_action_trigger(_make_click(_valid_value(), token="tok_race"))
+        assert resp_inflight.card is None
+        assert resp_inflight.toast is not None and resp_inflight.toast.content == _DESK_INFLIGHT_TOAST
+    finally:
+        release.set()
+    t1.join(timeout=3.0)
+
+    assert len(result_box) == 1 and result_box[0].card is not None
+    assert len(desk_ipc.server.requests) == 1
+
+    # Third click after settlement hits bounded cache.
+    resp_cached = adapter._on_card_action_trigger(_make_click(_valid_value(), token="tok_race"))
+    assert resp_cached is result_box[0]
+    assert len(desk_ipc.server.requests) == 1
+
+    # Verify bounded LRU eviction at _DESK_SETTLED_TOKENS_MAX (512).
+    for i in range(_DESK_SETTLED_TOKENS_MAX + 20):
+        adapter._release_desk_token(f"tok_evict_{i}", settled_response=_FakeP2Response())
+    assert len(adapter._settled_desk_tokens) == _DESK_SETTLED_TOKENS_MAX
+    assert "tok_race" not in adapter._settled_desk_tokens
+
+
+@pytest.mark.parametrize(
+    "bad_value",
+    [
+        {"desk_confirm": "v2", "confirm_id": "cfm_1", "action": "approve", "plan_version": 1},
+        {"desk_confirm": "", "confirm_id": "cfm_1", "action": "approve", "plan_version": 1},
+        {"desk_confirm": None, "confirm_id": "cfm_1", "action": "approve", "plan_version": 1},
+        {"desk_confirm": False},
+        {"desk_confirm": "v1"},
+        {"desk_confirm": "v1", "confirm_id": "../etc/passwd", "action": "approve", "plan_version": 1},
+        {"desk_confirm": "v1", "confirm_id": "cfm_1/../evil", "action": "approve", "plan_version": 1},
+        {"desk_confirm": "v1", "confirm_id": "cfm/1", "action": "approve", "plan_version": 1},
+        {"desk_confirm": "v1", "confirm_id": "cfm_1?x=1", "action": "approve", "plan_version": 1},
+        {"desk_confirm": "v1", "confirm_id": "cfm_1\n", "action": "approve", "plan_version": 1},
+        {"desk_confirm": "v1", "confirm_id": "a" * 129, "action": "approve", "plan_version": 1},
+        {"desk_confirm": "v1", "confirm_id": "cfm_1", "action": "force_buy", "plan_version": 1},
+        {"desk_confirm": "v1", "confirm_id": "cfm_1", "action": "approve", "plan_version": 0},
+        {"desk_confirm": "v1", "confirm_id": "cfm_1", "action": "approve", "plan_version": True},
+        {"desk_confirm": "v1", "confirm_id": "cfm_1", "action": "approve", "plan_version": "abc"},
+    ],
+)
+def test_key_presence_terminal_consumption_rejects_malformed_and_path_traversal(monkeypatch, desk_ipc, bad_value):
+    adapter = _make_adapter(
+        monkeypatch,
+        extra={"desk_confirm_ipc_sock": str(desk_ipc.sock), "desk_confirm_ipc_key_file": str(desk_ipc.key)},
+    )
+    adapter._handle_card_action_event = AsyncMock()
+    with patch("asyncio.run_coroutine_threadsafe") as mock_submit:
+        resp = adapter._on_card_action_trigger(_make_click(bad_value, token="tok_bad"))
+
+    assert isinstance(resp, _FakeP2Response)
+    assert resp.card is None
+    assert resp.toast is not None and resp.toast.content
+    assert len(desk_ipc.server.requests) == 0
+    mock_submit.assert_not_called()
+    adapter._handle_card_action_event.assert_not_called()
+
+
+def test_unauthorized_clicker_rejected_before_ipc_and_without_llm_leakage(monkeypatch, desk_ipc):
+    adapter = _make_adapter(
+        monkeypatch,
+        extra={"desk_confirm_ipc_sock": str(desk_ipc.sock), "desk_confirm_ipc_key_file": str(desk_ipc.key)},
+    )
+    adapter._handle_card_action_event = AsyncMock()
+    with patch("asyncio.run_coroutine_threadsafe") as mock_submit:
+        resp = adapter._on_card_action_trigger(_make_click(_valid_value(), open_id="ou_stranger", token="tok_unauth"))
+
+    assert isinstance(resp, _FakeP2Response)
+    assert resp.card is None
+    assert resp.toast is not None and resp.toast.content == _DESK_UNAUTHORIZED_TOAST
+    assert len(desk_ipc.server.requests) == 0
+    assert "tok_unauth" not in adapter._settled_desk_tokens
+    mock_submit.assert_not_called()
+    adapter._handle_card_action_event.assert_not_called()
+
+
+def test_unconfigured_or_unsafe_key_or_unexpected_exception_fails_closed(monkeypatch, desk_ipc):
+    # Unconfigured IPC
+    for env_key in (
+        "HERMES_DESK_CONFIRM_IPC_SOCK",
+        "HERMES_DESK_MANUAL_CONFIRM_IPC_DIR",
+        "HERMES_DESK_IPC_DIR",
+        "HERMES_DESK_MANUAL_CONFIRM_IPC_KEY_FILE",
+        "HERMES_DESK_CONFIRM_IPC_KEY_FILE",
+    ):
+        monkeypatch.delenv(env_key, raising=False)
+    adapter = _make_adapter(monkeypatch)
+    adapter._handle_card_action_event = AsyncMock()
+    resp = adapter._on_card_action_trigger(_make_click(_valid_value(), token="tok_uncfg"))
+    assert isinstance(resp, _FakeP2Response) and resp.card is None and resp.toast is not None
+    assert "tok_uncfg" not in adapter._settled_desk_tokens
+    adapter._handle_card_action_event.assert_not_called()
+
+    # World-readable key file rejected fail-closed
+    bad_key = desk_ipc.dir / "world.key"
+    bad_key.write_bytes(TEST_SECRET)
+    os.chmod(bad_key, 0o644)
+    adapter_bad_key = _make_adapter(
+        monkeypatch,
+        extra={"desk_confirm_ipc_sock": str(desk_ipc.sock), "desk_confirm_ipc_key_file": str(bad_key)},
+    )
+    resp_key = adapter_bad_key._on_card_action_trigger(_make_click(_valid_value(), token="tok_badkey"))
+    assert resp_key.toast is not None and len(desk_ipc.server.requests) == 0
+
+    # Unexpected runtime exception inside handler still returns toast, never None / never falls through
+    monkeypatch.setattr(adapter_bad_key, "_handle_desk_confirm_card_action_inner", MagicMock(side_effect=RuntimeError("boom")))
+    resp_boom = adapter_bad_key._on_card_action_trigger(_make_click(_valid_value(), token="tok_boom"))
+    assert isinstance(resp_boom, _FakeP2Response)
+    assert resp_boom.toast is not None and resp_boom.toast.content == _DESK_TIMEOUT_NEUTRAL_TOAST
+
+
+@pytest.mark.asyncio
+async def test_webhook_card_action_routes_desk_confirm_inline(monkeypatch, desk_ipc):
+    adapter = _make_adapter(
+        monkeypatch,
+        extra={"desk_confirm_ipc_sock": str(desk_ipc.sock), "desk_confirm_ipc_key_file": str(desk_ipc.key)},
+    )
+    adapter._loop = asyncio.get_running_loop()
+    adapter._handle_card_action_event = AsyncMock()
+
+    body = adapter._on_webhook_card_action({
+        "schema": "2.0",
+        "header": {"event_type": "card.action.trigger"},
+        "event": {
+            "token": "tok_webhook_1",
+            "operator": {"open_id": OWNER_OPEN_ID},
+            "context": {"open_chat_id": CHAT_ID, "open_message_id": MSG_ID},
+            "action": {"tag": "button", "value": _valid_value()},
+        },
+    })
+    assert body["card"]["type"] == "raw"
+    assert body["card"]["data"]["header"]["title"]["content"] == "执行中"
+    adapter._handle_card_action_event.assert_not_called()

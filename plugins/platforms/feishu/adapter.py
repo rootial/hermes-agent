@@ -95,6 +95,7 @@ from gateway.platforms.event import MessageEvent, MessageType, ProcessingOutcome
 from gateway.platforms.helpers import caption_is_command, prompt_id_counter, send_chunks
 from .cards import map_chat_type, pop_validated_prompt_state, resolve_source_chat_type, validate_card_action
 from .adapter_choice_cards import FeishuChoiceCardsMixin
+from .adapter_desk_confirm import FeishuDeskConfirmMixin
 from .adapter_synthetic_events import FeishuSyntheticEventsMixin
 from gateway.status import acquire_scoped_lock
 from gateway.status_scoped_locks import release_scoped_lock
@@ -1288,7 +1289,7 @@ def _sdk_build(request_cls: Any, **fields: Any) -> Any:
     return builder.build()
 
 
-class FeishuAdapter(FeishuChoiceCardsMixin, FeishuSyntheticEventsMixin, BasePlatformAdapter):
+class FeishuAdapter(FeishuDeskConfirmMixin, FeishuChoiceCardsMixin, FeishuSyntheticEventsMixin, BasePlatformAdapter):
     """Feishu/Lark bot adapter."""
     # Answers /p/<profile>/... on the default listener for a served secondary (shared_ingress).
     serves_profile_prefix: bool = True
@@ -2216,7 +2217,7 @@ class FeishuAdapter(FeishuChoiceCardsMixin, FeishuSyntheticEventsMixin, BasePlat
         action = getattr(event, "action", None)
         action_value = getattr(action, "value", {}) or {}
         for key, handler in self._CARD_ACTION_ROUTES if isinstance(action_value, dict) else ():
-            if action_value.get(key):
+            if (key in action_value) if key == "desk_confirm" else action_value.get(key):
                 return getattr(self, handler)(event=event, action_value=action_value, loop=loop)
         self._submit_on_loop(loop, self._handle_card_action_event(data))
         return self._card_response()

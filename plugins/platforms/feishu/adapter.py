@@ -1484,6 +1484,7 @@ class FeishuAdapter(FeishuDeskConfirmMixin, FeishuChoiceCardsMixin, FeishuSynthe
 
     def _shutdown_sdk_executor(self) -> None:
         """Stop the adapter-owned SDK executor without touching the loop default."""
+        self._shutdown_desk_confirm_executor()
         lock = getattr(self, "_sdk_executor_lock", None)
         if lock is None:
             return
@@ -1491,16 +1492,16 @@ class FeishuAdapter(FeishuDeskConfirmMixin, FeishuChoiceCardsMixin, FeishuSynthe
             self._sdk_executor_closing = True
             executor = getattr(self, "_sdk_executor", None)
             self._sdk_executor = None
-        if executor is None:
-            return
-        try:
-            executor.shutdown(wait=False, cancel_futures=True)
-        except TypeError:
-            executor.shutdown(wait=False)
+        if executor is not None:
+            try:
+                executor.shutdown(wait=False, cancel_futures=True)
+            except TypeError:
+                executor.shutdown(wait=False)
 
     async def connect(self, *, is_reconnect: bool = False) -> bool:
         """Connect to Feishu/Lark."""
         self._sdk_executor_closing = False  # re-arm the SDK executor after a prior disconnect
+        self._rearm_desk_confirm_executor()
         if not self._app_id or not self._app_secret:
             logger.error("[Feishu] FEISHU_APP_ID or FEISHU_APP_SECRET not set")
             return False
@@ -2741,6 +2742,8 @@ class FeishuAdapter(FeishuDeskConfirmMixin, FeishuChoiceCardsMixin, FeishuSynthe
 
         event_type = str((payload.get("header") or {}).get("event_type") or "")
         if event_type == "card.action.trigger":
+            if self._is_desk_confirm_webhook_payload(payload):
+                return web.json_response(await self._run_desk_confirm_webhook(payload))
             return web.json_response(self._on_webhook_card_action(payload))
         data = self._namespace_from_mapping(payload)
         if event_type in {"im.message.reaction.created_v1", "im.message.reaction.deleted_v1"}:

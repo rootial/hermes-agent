@@ -10,6 +10,7 @@ import importlib.util
 import json
 import logging
 import os
+import socket
 import socketserver
 import sys
 import tempfile
@@ -30,6 +31,7 @@ from gateway.config import PlatformConfig
 import plugins.platforms.feishu.adapter as feishu_module
 from plugins.platforms.feishu.adapter import FeishuAdapter
 from plugins.platforms.feishu.adapter_desk_confirm import (
+    MAX_INFLIGHT_DESK_TOKENS,
     _DESK_CONFIRM_TIMEOUT_SECONDS,
     _DESK_INFLIGHT_TOAST,
     _DESK_SETTLED_TOKENS_MAX,
@@ -502,6 +504,284 @@ def test_unconfigured_or_unsafe_key_or_unexpected_exception_fails_closed(monkeyp
     resp_boom = adapter_bad_key._on_card_action_trigger(_make_click(_valid_value(), token="tok_boom"))
     assert isinstance(resp_boom, _FakeP2Response)
     assert resp_boom.toast is not None and resp_boom.toast.content == _DESK_TIMEOUT_NEUTRAL_TOAST
+
+
+def test_unexpected_exception_logs_only_class_name_without_message_or_traceback(monkeypatch, desk_ipc, caplog):
+    adapter = _make_adapter(
+        monkeypatch,
+        extra={"desk_confirm_ipc_sock": str(desk_ipc.sock), "desk_confirm_ipc_key_file": str(desk_ipc.key)},
+    )
+    secret_sentinel = "SENSITIVE_INTERNAL_DETAIL_998877"
+    monkeypatch.setattr(
+        adapter,
+        "_handle_desk_confirm_card_action_inner",
+        MagicMock(side_effect=RuntimeError(secret_sentinel)),
+    )
+    with caplog.at_level(logging.DEBUG):
+        resp = adapter._on_card_action_trigger(_make_click(_valid_value(), token="tok_exc_log"))
+
+    assert isinstance(resp, _FakeP2Response)
+    assert resp.toast is not None and resp.toast.content == _DESK_TIMEOUT_NEUTRAL_TOAST
+    matching = [rec for rec in caplog.records if "Unexpected desk confirm callback error" in rec.getMessage()]
+    assert len(matching) == 1
+    assert "RuntimeError" in matching[0].getMessage()
+    assert secret_sentinel not in matching[0].getMessage()
+    assert matching[0].exc_info is None
+
+
+def test_single_total_deadline_aborts_split_headers_and_body_delay(monkeypatch):
+    """Headers after 60% of budget + body after another 60% (>100% total) must abort cleanly."""
+    with tempfile.TemporaryDirectory(prefix="dk_dl_") as raw_dir:
+        base = Path(raw_dir)
+        key_file = base / "confirm_ipc.key"
+        key_file.write_bytes(TEST_SECRET + b"\n")
+        os.chmod(key_file, 0o600)
+        sock_path = base / "confirm.sock"
+        stop_event = threading.Event()
+        slow_first = {"remaining": 1}
+
+        srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        srv.bind(str(sock_path))
+        srv.listen(4)
+        srv.settimeout(0.1)
+
+        def _serve() -> None:
+            while not stop_event.is_set():
+                try:
+                    conn, _ = srv.accept()
+                except TimeoutError:
+                    continue
+                except OSError:
+                    break
+                with conn:
+                    conn.settimeout(1.0)
+                    try:
+                        conn.recv(4096)
+                    except OSError:
+                        continue
+                    body = json.dumps({
+                        "ok": True,
+                        "code": "ALREADY_SETTLED",
+                        "card": {"header": {"title": {"tag": "plain_text", "content": "已处理"}}, "elements": []},
+                    }, ensure_ascii=False).encode()
+                    header = (
+                        "HTTP/1.1 200 OK\r\n"
+                        "Content-Type: application/json\r\n"
+                        f"Content-Length: {len(body)}\r\n"
+                        "Connection: close\r\n\r\n"
+                    ).encode()
+                    if slow_first["remaining"] > 0:
+                        slow_first["remaining"] -= 1
+                        stop_event.wait(timeout=0.18)  # 60% of 0.30s budget before headers
+                        try:
+                            conn.sendall(header)
+                        except OSError:
+                            continue
+                        stop_event.wait(timeout=0.18)  # another 60% before body (total 120%)
+                        try:
+                            conn.sendall(body)
+                        except OSError:
+                            continue
+                    else:
+                        try:
+                            conn.sendall(header + body)
+                        except OSError:
+                            continue
+
+        thread = threading.Thread(target=_serve, daemon=True)
+        thread.start()
+        try:
+            adapter = _make_adapter(
+                monkeypatch,
+                extra={"desk_confirm_ipc_sock": str(sock_path), "desk_confirm_ipc_key_file": str(key_file)},
+            )
+            adapter._desk_confirm_timeout = 0.30
+
+            t0 = time.monotonic()
+            resp1 = adapter._on_card_action_trigger(_make_click(_valid_value(), token="tok_split_dl"))
+            elapsed = time.monotonic() - t0
+
+            assert elapsed < 0.45
+            assert resp1.card is None
+            assert resp1.toast is not None and resp1.toast.content == _DESK_TIMEOUT_NEUTRAL_TOAST
+            assert "tok_split_dl" not in adapter._inflight_desk_tokens
+            assert "tok_split_dl" not in adapter._settled_desk_tokens
+
+            # Same token retries cleanly once server responds promptly.
+            resp2 = adapter._on_card_action_trigger(_make_click(_valid_value(), token="tok_split_dl"))
+            assert resp2.card is not None and resp2.card.data["header"]["title"]["content"] == "已处理"
+            assert "tok_split_dl" in adapter._settled_desk_tokens
+        finally:
+            stop_event.set()
+            srv.close()
+            thread.join(timeout=2.0)
+
+
+@pytest.mark.parametrize(
+    "transient_code",
+    [
+        "IPC_TIMESTAMP_OUT_OF_WINDOW",
+        "INVALID_IPC_SIGNATURE",
+        "MISSING_IPC_SIGNATURE_HEADERS",
+        "INVALID_IPC_TIMESTAMP",
+        "IPC_SIGNATURE_INVALID",
+        "IPC_AUTH_MISSING",
+        "ACCOUNT_UID_NOT_CONFIGURED",
+        "UNKNOWN_403_REASON",
+    ],
+)
+def test_transient_pre_mutation_403_is_not_cached_and_redelivery_succeeds(monkeypatch, desk_ipc, transient_code):
+    calls = 0
+
+    def _fail_then_succeed(path, payload, hdrs):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            return 403, {"ok": False, "error": transient_code}
+        return 200, {
+            "ok": True,
+            "code": "REJECTED",
+            "card": {"header": {"title": {"tag": "plain_text", "content": "已放弃"}}, "elements": []},
+        }
+
+    desk_ipc.server.handler_fn = _fail_then_succeed
+    adapter = _make_adapter(
+        monkeypatch,
+        extra={"desk_confirm_ipc_sock": str(desk_ipc.sock), "desk_confirm_ipc_key_file": str(desk_ipc.key)},
+    )
+    tok = f"tok_transient_{transient_code}"
+
+    resp1 = adapter._on_card_action_trigger(_make_click(_valid_value(action="reject"), token=tok))
+    assert resp1.card is None and resp1.toast is not None
+    assert tok not in adapter._settled_desk_tokens
+    assert tok not in adapter._inflight_desk_tokens
+
+    resp2 = adapter._on_card_action_trigger(_make_click(_valid_value(action="reject"), token=tok))
+    assert resp2.card is not None and resp2.card.data["header"]["title"]["content"] == "已放弃"
+    assert len(desk_ipc.server.requests) == 2
+    assert desk_ipc.server.requests[1]["sig_valid"] is True
+    assert tok in adapter._settled_desk_tokens
+
+
+def test_inflight_token_cap_rejects_overflow_without_evicting_active(monkeypatch, desk_ipc):
+    adapter = _make_adapter(
+        monkeypatch,
+        extra={"desk_confirm_ipc_sock": str(desk_ipc.sock), "desk_confirm_ipc_key_file": str(desk_ipc.key)},
+    )
+    active_tokens = {f"tok_active_{i}" for i in range(MAX_INFLIGHT_DESK_TOKENS)}
+    adapter._inflight_desk_tokens.update(active_tokens)
+
+    resp_full = adapter._on_card_action_trigger(_make_click(_valid_value(), token="tok_overflow"))
+    assert resp_full.card is None
+    assert resp_full.toast is not None and resp_full.toast.content == _DESK_TIMEOUT_NEUTRAL_TOAST
+    assert len(desk_ipc.server.requests) == 0
+    assert adapter._inflight_desk_tokens == active_tokens
+    assert "tok_overflow" not in adapter._settled_desk_tokens
+
+    # Once a slot frees up, the rejected token succeeds cleanly on retry.
+    adapter._inflight_desk_tokens.remove("tok_active_0")
+    resp_ok = adapter._on_card_action_trigger(_make_click(_valid_value(), token="tok_overflow"))
+    assert resp_ok.card is not None and len(desk_ipc.server.requests) == 1
+    assert "tok_overflow" in adapter._settled_desk_tokens
+
+
+class _WebhookBody:
+    def __init__(self, raw: bytes) -> None:
+        self._raw = raw
+
+    async def readexactly(self, size: int) -> bytes:
+        if len(self._raw) < size:
+            raise asyncio.IncompleteReadError(self._raw, size)
+        return self._raw[:size]
+
+
+@pytest.mark.asyncio
+async def test_webhook_desk_confirm_offloaded_off_event_loop_and_preserves_profile_context(monkeypatch, desk_ipc):
+    from agent.secret_scope import reset_secret_scope, set_secret_scope
+
+    for env_key in (
+        "HERMES_DESK_CONFIRM_IPC_SOCK",
+        "HERMES_DESK_MANUAL_CONFIRM_IPC_DIR",
+        "HERMES_DESK_IPC_DIR",
+        "HERMES_DESK_MANUAL_CONFIRM_IPC_KEY_FILE",
+        "HERMES_DESK_CONFIRM_IPC_KEY_FILE",
+    ):
+        monkeypatch.delenv(env_key, raising=False)
+
+    entered = threading.Event()
+    release = threading.Event()
+
+    def _gated(path, payload, hdrs):
+        entered.set()
+        release.wait(timeout=5.0)
+        return 202, {
+            "ok": True,
+            "code": "CLAIMED_EXECUTING",
+            "card": {"header": {"title": {"tag": "plain_text", "content": "执行中"}}, "elements": []},
+        }
+
+    desk_ipc.server.handler_fn = _gated
+    adapter = _make_adapter(monkeypatch)
+    adapter._loop = asyncio.get_running_loop()
+    adapter._handle_card_action_event = AsyncMock()
+
+    raw_body = json.dumps({
+        "schema": "2.0",
+        "header": {"event_type": "card.action.trigger"},
+        "event": {
+            "token": "tok_webhook_offload",
+            "operator": {"open_id": OWNER_OPEN_ID},
+            "context": {"open_chat_id": CHAT_ID, "open_message_id": MSG_ID},
+            "action": {"tag": "button", "value": _valid_value()},
+        },
+    }).encode()
+    request = SimpleNamespace(remote="127.0.0.1", content_length=None, headers={}, content=_WebhookBody(raw_body))
+
+    # Bind profile secrets ONLY in ContextVar scope (not os.environ / config.extra)
+    # to prove copy_context().run propagates profile scope across the worker hop.
+    scope_token = set_secret_scope({
+        "HERMES_DESK_CONFIRM_IPC_SOCK": str(desk_ipc.sock),
+        "HERMES_DESK_CONFIRM_IPC_KEY_FILE": str(desk_ipc.key),
+    })
+    try:
+        webhook_task = asyncio.create_task(adapter._handle_webhook_request(request))
+        loop = asyncio.get_running_loop()
+        deadline = time.monotonic() + 3.0
+        while not entered.is_set() and time.monotonic() < deadline:
+            await asyncio.sleep(0)
+        assert entered.is_set(), "UDS handler did not start on worker thread"
+        assert not webhook_task.done()
+
+        # Prove another coroutine on the SAME webhook event loop makes real progress
+        # while the synchronous Desk UDS call is actively blocked in flight.
+        progress_done = asyncio.Event()
+        progress_steps: list[int] = []
+
+        async def _peer_coroutine() -> None:
+            for step in range(5):
+                progress_steps.append(step)
+                await asyncio.sleep(0)
+            progress_done.set()
+
+        peer_task = loop.create_task(_peer_coroutine())
+        await asyncio.wait_for(progress_done.wait(), timeout=2.0)
+        await peer_task
+        assert progress_steps == [0, 1, 2, 3, 4]
+        assert not webhook_task.done()
+
+        release.set()
+        web_resp = await asyncio.wait_for(webhook_task, timeout=3.0)
+
+        assert web_resp.status == 200
+        body = json.loads(web_resp.body)
+        assert body["card"]["type"] == "raw"
+        assert body["card"]["data"]["header"]["title"]["content"] == "执行中"
+        assert len(desk_ipc.server.requests) == 1
+        adapter._handle_card_action_event.assert_not_called()
+    finally:
+        release.set()
+        reset_secret_scope(scope_token)
+        adapter._shutdown_desk_confirm_executor()
 
 
 @pytest.mark.asyncio

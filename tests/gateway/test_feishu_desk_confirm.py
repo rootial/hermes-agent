@@ -529,6 +529,27 @@ def test_unexpected_exception_logs_only_class_name_without_message_or_traceback(
     assert matching[0].exc_info is None
 
 
+def _drain_http_request(conn: socket.socket) -> None:
+    """Read complete HTTP headers and Content-Length body before responding/closing."""
+    buf = b""
+    while b"\r\n\r\n" not in buf:
+        chunk = conn.recv(4096)
+        if not chunk:
+            return
+        buf += chunk
+    head, rest = buf.split(b"\r\n\r\n", 1)
+    content_length = 0
+    for line in head.split(b"\r\n")[1:]:
+        if line.lower().startswith(b"content-length:"):
+            content_length = int(line.split(b":", 1)[1].strip())
+            break
+    while len(rest) < content_length:
+        chunk = conn.recv(4096)
+        if not chunk:
+            return
+        rest += chunk
+
+
 def test_single_total_deadline_aborts_split_headers_and_body_delay(monkeypatch):
     """Headers after 60% of budget + body after another 60% (>100% total) must abort cleanly."""
     with tempfile.TemporaryDirectory(prefix="dk_dl_") as raw_dir:
@@ -556,7 +577,7 @@ def test_single_total_deadline_aborts_split_headers_and_body_delay(monkeypatch):
                 with conn:
                     conn.settimeout(1.0)
                     try:
-                        conn.recv(4096)
+                        _drain_http_request(conn)
                     except OSError:
                         continue
                     body = json.dumps({
@@ -782,6 +803,306 @@ async def test_webhook_desk_confirm_offloaded_off_event_loop_and_preserves_profi
         release.set()
         reset_secret_scope(scope_token)
         adapter._shutdown_desk_confirm_executor()
+
+
+@pytest.mark.asyncio
+async def test_webhook_executor_bounds_admission_5_concurrent_1s_requests(monkeypatch, desk_ipc):
+    """5 concurrent 1s webhook requests: 4 run in parallel within 1.5s; 5th fails fast with retryable toast."""
+    cancel_wait = threading.Event()
+
+    def _slow_handler(path, payload, hdrs):
+        cancel_wait.wait(timeout=1.0)
+        return 202, {
+            "ok": True,
+            "code": "CLAIMED_EXECUTING",
+            "card": {"header": {"title": {"tag": "plain_text", "content": "执行中"}}, "elements": []},
+        }
+
+    desk_ipc.server.handler_fn = _slow_handler
+    adapter = _make_adapter(
+        monkeypatch,
+        extra={"desk_confirm_ipc_sock": str(desk_ipc.sock), "desk_confirm_ipc_key_file": str(desk_ipc.key)},
+    )
+    adapter._loop = asyncio.get_running_loop()
+    adapter._handle_card_action_event = AsyncMock()
+
+    def _make_req(tok: str) -> SimpleNamespace:
+        raw = json.dumps({
+            "schema": "2.0",
+            "header": {"event_type": "card.action.trigger"},
+            "event": {
+                "token": tok,
+                "operator": {"open_id": OWNER_OPEN_ID},
+                "context": {"open_chat_id": CHAT_ID, "open_message_id": MSG_ID},
+                "action": {"tag": "button", "value": _valid_value()},
+            },
+        }).encode()
+        return SimpleNamespace(remote="127.0.0.1", content_length=None, headers={}, content=_WebhookBody(raw))
+
+    async def _timed_call(tok: str) -> tuple[str, float, dict]:
+        t0 = time.monotonic()
+        resp = await adapter._handle_webhook_request(_make_req(tok))
+        return tok, time.monotonic() - t0, json.loads(resp.body)
+
+    try:
+        results = await asyncio.gather(*(_timed_call(f"tok_wh_burst_{i}") for i in range(5)))
+        succeeded = [(tok, dt, body) for tok, dt, body in results if "card" in body]
+        rejected = [(tok, dt, body) for tok, dt, body in results if "card" not in body]
+
+        assert len(succeeded) == 4
+        assert len(rejected) == 1
+        for _tok, dt, body in succeeded:
+            assert dt < 1.5, f"admitted webhook request breached 1.5s budget: {dt:.3f}s"
+            assert body["card"]["data"]["header"]["title"]["content"] == "执行中"
+
+        rej_tok, rej_dt, rej_body = rejected[0]
+        assert rej_dt < 0.5, f"5th webhook request queued instead of failing fast: {rej_dt:.3f}s"
+        assert rej_body["toast"]["content"] == _DESK_TIMEOUT_NEUTRAL_TOAST
+        assert rej_tok not in adapter._settled_desk_tokens
+        assert len(desk_ipc.server.requests) == 4
+
+        # Retrying the rejected 5th request with the same token now succeeds cleanly.
+        desk_ipc.server.handler_fn = desk_ipc.server._default_handler
+        retry_resp = await adapter._handle_webhook_request(_make_req(rej_tok))
+        retry_body = json.loads(retry_resp.body)
+        assert retry_body["card"]["data"]["header"]["title"]["content"] == "执行中"
+        assert rej_tok in adapter._settled_desk_tokens
+        adapter._handle_card_action_event.assert_not_called()
+    finally:
+        cancel_wait.set()
+        adapter._shutdown_desk_confirm_executor()
+
+
+@pytest.mark.asyncio
+async def test_webhook_ingress_deadline_propagated_across_worker_boundary(monkeypatch, desk_ipc):
+    """Pre-UDS delay + UDS delay exceeding webhook ingress budget must abort using ingress deadline."""
+    stop_wait = threading.Event()
+
+    def _delayed_uds(path, payload, hdrs):
+        stop_wait.wait(timeout=0.30)
+        return 200, {
+            "ok": True,
+            "code": "ALREADY_SETTLED",
+            "card": {"header": {"title": {"tag": "plain_text", "content": "已处理"}}, "elements": []},
+        }
+
+    desk_ipc.server.handler_fn = _delayed_uds
+    adapter = _make_adapter(
+        monkeypatch,
+        extra={"desk_confirm_ipc_sock": str(desk_ipc.sock), "desk_confirm_ipc_key_file": str(desk_ipc.key)},
+    )
+    adapter._desk_confirm_timeout = 0.40
+    adapter._loop = asyncio.get_running_loop()
+
+    real_webhook_card = adapter._on_webhook_card_action
+
+    def _delayed_worker_entry(payload):
+        # Simulate worker scheduling / pre-UDS work consuming 0.25s of the 0.40s budget.
+        # UDS alone takes 0.30s (< 0.40s), so only ingress-deadline propagation aborts at ~0.40s.
+        stop_wait.wait(timeout=0.25)
+        return real_webhook_card(payload)
+
+    monkeypatch.setattr(adapter, "_on_webhook_card_action", _delayed_worker_entry)
+
+    raw_body = json.dumps({
+        "schema": "2.0",
+        "header": {"event_type": "card.action.trigger"},
+        "event": {
+            "token": "tok_ingress_dl",
+            "operator": {"open_id": OWNER_OPEN_ID},
+            "context": {"open_chat_id": CHAT_ID, "open_message_id": MSG_ID},
+            "action": {"tag": "button", "value": _valid_value()},
+        },
+    }).encode()
+    req = SimpleNamespace(remote="127.0.0.1", content_length=None, headers={}, content=_WebhookBody(raw_body))
+
+    try:
+        t0 = time.monotonic()
+        web_resp = await adapter._handle_webhook_request(req)
+        elapsed = time.monotonic() - t0
+        body = json.loads(web_resp.body)
+        assert elapsed < 0.52, f"ingress deadline was not enforced across worker boundary ({elapsed:.3f}s)"
+        assert "card" not in body
+        assert body["toast"]["content"] == _DESK_TIMEOUT_NEUTRAL_TOAST
+        assert "tok_ingress_dl" not in adapter._settled_desk_tokens
+    finally:
+        stop_wait.set()
+        adapter._shutdown_desk_confirm_executor()
+
+
+def _run_raw_uds_sequence(responses: list[bytes]):
+    """Context manager yielding (sock_path, key_file, hits_counter) serving raw HTTP byte payloads in order."""
+    import contextlib
+
+    @contextlib.contextmanager
+    def _ctx():
+        with tempfile.TemporaryDirectory(prefix="dk_raw_") as raw_dir:
+            base = Path(raw_dir)
+            key_file = base / "confirm_ipc.key"
+            key_file.write_bytes(TEST_SECRET + b"\n")
+            os.chmod(key_file, 0o600)
+            sock_path = base / "confirm.sock"
+            stop_event = threading.Event()
+            state = {"hits": 0}
+
+            srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            srv.bind(str(sock_path))
+            srv.listen(4)
+            srv.settimeout(0.1)
+
+            def _serve() -> None:
+                while not stop_event.is_set():
+                    try:
+                        conn, _ = srv.accept()
+                    except TimeoutError:
+                        continue
+                    except OSError:
+                        break
+                    with conn:
+                        conn.settimeout(1.0)
+                        try:
+                            _drain_http_request(conn)
+                        except OSError:
+                            continue
+                        idx = min(state["hits"], len(responses) - 1)
+                        state["hits"] += 1
+                        try:
+                            conn.sendall(responses[idx])
+                        except OSError:
+                            pass
+
+            thread = threading.Thread(target=_serve, daemon=True)
+            thread.start()
+            try:
+                yield sock_path, key_file, state
+            finally:
+                stop_event.set()
+                srv.close()
+                thread.join(timeout=2.0)
+
+    return _ctx()
+
+
+def test_premature_eof_on_content_length_410_is_retryable_and_retry_returns_full_card(monkeypatch):
+    """Truncated Content-Length 410 must NOT settle toast-only; same-token retry returns full expired card."""
+    full_body = json.dumps({
+        "ok": False,
+        "code": "CONFIRMATION_EXPIRED",
+        "card": {"header": {"title": {"tag": "plain_text", "content": "确认卡已过期"}}, "elements": []},
+    }, ensure_ascii=False).encode()
+    truncated_410 = (
+        b"HTTP/1.1 410 Gone\r\n"
+        b"Content-Type: application/json\r\n"
+        b"Content-Length: 200\r\n"
+        b"Connection: close\r\n\r\n"
+        + full_body[:20]
+    )
+    complete_410 = (
+        b"HTTP/1.1 410 Gone\r\n"
+        b"Content-Type: application/json\r\n"
+        + f"Content-Length: {len(full_body)}\r\n".encode()
+        + b"Connection: close\r\n\r\n"
+        + full_body
+    )
+
+    with _run_raw_uds_sequence([truncated_410, complete_410]) as (sock_path, key_file, state):
+        adapter = _make_adapter(
+            monkeypatch,
+            extra={"desk_confirm_ipc_sock": str(sock_path), "desk_confirm_ipc_key_file": str(key_file)},
+        )
+        # Attempt 1: premature EOF after 20/200 bytes -> retryable transport failure, NOT cached.
+        resp1 = adapter._on_card_action_trigger(_make_click(_valid_value(), token="tok_trunc_410"))
+        assert resp1.card is None
+        assert resp1.toast is not None and resp1.toast.content == _DESK_TIMEOUT_NEUTRAL_TOAST
+        assert "tok_trunc_410" not in adapter._settled_desk_tokens
+        assert "tok_trunc_410" not in adapter._inflight_desk_tokens
+
+        # Attempt 2 (same token): complete 410 -> authoritative expired card settled & returned.
+        resp2 = adapter._on_card_action_trigger(_make_click(_valid_value(), token="tok_trunc_410"))
+        assert state["hits"] == 2
+        assert resp2.card is not None
+        assert resp2.card.data["header"]["title"]["content"] == "确认卡已过期"
+        assert resp2.toast is not None and "已过期" in resp2.toast.content
+        assert "tok_trunc_410" in adapter._settled_desk_tokens
+
+
+@pytest.mark.parametrize(
+    ("case_name", "bad_raw_response"),
+    [
+        (
+            "malformed_content_length",
+            b"HTTP/1.1 410 Gone\r\nContent-Type: application/json\r\nContent-Length: abc\r\nConnection: close\r\n\r\n{}",
+        ),
+        (
+            "conflicting_content_length",
+            b"HTTP/1.1 410 Gone\r\nContent-Length: 10\r\nContent-Length: 20\r\nConnection: close\r\n\r\n0123456789",
+        ),
+        (
+            "oversized_content_length",
+            b"HTTP/1.1 410 Gone\r\nContent-Length: 256\r\nConnection: close\r\n\r\n" + (b"x" * 256),
+        ),
+        (
+            "conflicting_te_and_cl",
+            b"HTTP/1.1 410 Gone\r\nTransfer-Encoding: chunked\r\nContent-Length: 2\r\nConnection: close\r\n\r\n2\r\n{}\r\n0\r\n\r\n",
+        ),
+        (
+            "incomplete_chunked",
+            b'HTTP/1.1 410 Gone\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n14\r\n{"ok":false,"code":"\r\n',
+        ),
+        (
+            "oversized_chunked",
+            b"HTTP/1.1 410 Gone\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\nc9\r\n"
+            + (b"a" * 201)
+            + b"\r\n0\r\n\r\n",
+        ),
+        (
+            "oversized_eof_delimited",
+            b"HTTP/1.1 410 Gone\r\nConnection: close\r\n\r\n" + (b"z" * 201),
+        ),
+        (
+            "truncated_json_eof_delimited",
+            b'HTTP/1.1 410 Gone\r\nConnection: close\r\n\r\n{"ok":false,"code":"CONFIRMATION_',
+        ),
+    ],
+)
+def test_malformed_chunked_and_oversized_http_responses_are_retryable(monkeypatch, case_name, bad_raw_response):
+    import plugins.platforms.feishu.adapter_desk_confirm as desk_mod
+
+    monkeypatch.setattr(desk_mod, "_DESK_MAX_RESPONSE_BYTES", 200)
+    valid_body = json.dumps({
+        "ok": False,
+        "code": "CONFIRMATION_EXPIRED",
+        "card": {"header": {"title": {"tag": "plain_text", "content": "已过期卡片"}}, "elements": []},
+    }, ensure_ascii=False).encode()
+    assert len(valid_body) <= 200
+    # Serve recovery response using valid chunked encoding to verify valid chunked also works end-to-end.
+    valid_chunked = (
+        b"HTTP/1.1 410 Gone\r\n"
+        b"Content-Type: application/json\r\n"
+        b"Transfer-Encoding: chunked\r\n"
+        b"Connection: close\r\n\r\n"
+        + f"{len(valid_body):x}\r\n".encode()
+        + valid_body
+        + b"\r\n0\r\n\r\n"
+    )
+
+    with _run_raw_uds_sequence([bad_raw_response, valid_chunked]) as (sock_path, key_file, state):
+        adapter = _make_adapter(
+            monkeypatch,
+            extra={"desk_confirm_ipc_sock": str(sock_path), "desk_confirm_ipc_key_file": str(key_file)},
+        )
+        tok = f"tok_bad_{case_name}"
+        resp1 = adapter._on_card_action_trigger(_make_click(_valid_value(), token=tok))
+        assert resp1.card is None
+        assert resp1.toast is not None and resp1.toast.content == _DESK_TIMEOUT_NEUTRAL_TOAST
+        assert tok not in adapter._settled_desk_tokens
+        assert tok not in adapter._inflight_desk_tokens
+
+        resp2 = adapter._on_card_action_trigger(_make_click(_valid_value(), token=tok))
+        assert state["hits"] == 2
+        assert resp2.card is not None
+        assert resp2.card.data["header"]["title"]["content"] == "已过期卡片"
+        assert tok in adapter._settled_desk_tokens
 
 
 @pytest.mark.asyncio
